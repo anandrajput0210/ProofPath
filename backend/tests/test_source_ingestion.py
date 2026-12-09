@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import socket
@@ -11,8 +12,11 @@ from fastapi.testclient import TestClient
 from app.ai_extraction import ExtractedClaim, GeminiExtraction, build_multi_source_extraction_prompt
 from app.main import app
 from app.source_ingestion import (
+    _PinnedNetworkBackend,
+    _PinnedHTTPTransport,
     SourceIngestionError,
     _ReadableHTMLParser,
+    _ValidatedURL,
     _validate_public_http_url,
     extract_pdf_source,
     fetch_url_source,
@@ -56,6 +60,35 @@ class Phase3SourceIngestionTests(unittest.TestCase):
         with patch("app.source_ingestion.socket.getaddrinfo", return_value=fake_info):
             with self.assertRaisesRegex(SourceIngestionError, "non-public"):
                 _validate_public_http_url("https://public-looking.example/notice")
+
+    def test_validated_public_address_is_pinned_for_the_http_connection(self):
+        fake_info = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with patch("app.source_ingestion.socket.getaddrinfo", return_value=fake_info):
+            validated = _validate_public_http_url("https://public-looking.example/notice")
+
+        class FakeBackend:
+            destination = None
+
+            async def connect_tcp(self, host, port, **kwargs):
+                self.destination = (host, port)
+                return "connected"
+
+        backend = FakeBackend()
+        pinned = _PinnedNetworkBackend(validated, backend)
+        connected = asyncio.run(pinned.connect_tcp("public-looking.example", 443))
+
+        self.assertEqual(validated.address, "93.184.216.34")
+        self.assertEqual(backend.destination, ("93.184.216.34", 443))
+        self.assertEqual(connected, "connected")
+
+    def test_pinned_transport_rejects_unvalidated_host_or_port(self):
+        pinned = _PinnedNetworkBackend(
+            _ValidatedURL("https://example.org/", "example.org", 443, "93.184.216.34"),
+        )
+        with self.assertRaisesRegex(OSError, "unvalidated destination"):
+            asyncio.run(pinned.connect_tcp("other.example", 443))
+        with self.assertRaisesRegex(OSError, "unvalidated destination"):
+            asyncio.run(pinned.connect_tcp("example.org", 8443))
 
     def test_html_extractor_ignores_script_and_style_content(self):
         parser = _ReadableHTMLParser()
@@ -278,6 +311,8 @@ class Phase3MultiSourceApiTests(unittest.TestCase):
         self.assertIn("source ID", report.rejected_claims[0].reason)
 
     def test_html_url_fetch_extracts_visible_text_and_title(self):
+        clients = []
+
         class FakeStreamResponse:
             status_code = 200
             headers = {"content-type": "text/html; charset=utf-8", "content-length": "170"}
@@ -294,6 +329,7 @@ class Phase3MultiSourceApiTests(unittest.TestCase):
 
         class FakeClient:
             def __init__(self, **kwargs):
+                clients.append(self)
                 self.kwargs = kwargs
 
             async def __aenter__(self):
@@ -307,14 +343,15 @@ class Phase3MultiSourceApiTests(unittest.TestCase):
                 self.url_requested = url
                 return FakeStreamResponse()
 
-        with patch("app.source_ingestion._validate_public_http_url", return_value="https://example.org/scholarship"), \
+        validated = _ValidatedURL("https://example.org/scholarship", "example.org", 443, "93.184.216.34")
+        with patch("app.source_ingestion._validate_public_http_url", return_value=validated), \
              patch("app.source_ingestion.httpx.AsyncClient", FakeClient):
-            import asyncio
             source = asyncio.run(fetch_url_source("https://example.org/scholarship", "source-9"))
 
         self.assertEqual(source.source_id, "source-9")
         self.assertEqual(source.source_name, "Official Scholarship")
         self.assertEqual(source.source_type, "url")
+        self.assertIsInstance(clients[0].kwargs["transport"], _PinnedHTTPTransport)
         self.assertIn("Applications close on 15 December 2026", source.page_texts[0][1])
         self.assertNotIn("ignore", source.page_texts[0][1])
 
@@ -347,9 +384,9 @@ class Phase3MultiSourceApiTests(unittest.TestCase):
             def stream(self, method, url):
                 return FakeStreamResponse()
 
-        with patch("app.source_ingestion._validate_public_http_url", return_value="https://example.org/redirect"), \
+        validated = _ValidatedURL("https://example.org/redirect", "example.org", 443, "93.184.216.34")
+        with patch("app.source_ingestion._validate_public_http_url", return_value=validated), \
              patch("app.source_ingestion.httpx.AsyncClient", FakeClient):
-            import asyncio
             with self.assertRaisesRegex(SourceIngestionError, "Redirects are disabled"):
                 asyncio.run(fetch_url_source("https://example.org/redirect", "source-1"))
 

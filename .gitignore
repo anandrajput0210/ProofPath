@@ -29,6 +29,7 @@ node_modules/
 dist/
 coverage/
 *.tsbuildinfo
+/frontend/.engine-test-build/
 
 # Editors and operating systems
 .vscode/
@@ -43,3 +44,5 @@ Thumbs.db
 
 # Local editor backups
 *.backup
+
+/backend/private_documents/

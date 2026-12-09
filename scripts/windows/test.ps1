@@ -19,6 +19,9 @@ Push-Location $frontend
 try {
     npm run test:source-coverage
     if ($LASTEXITCODE -ne 0) { throw 'Source Coverage Map tests failed.' }
+    Write-Host '=== Grantly engine tests ===' -ForegroundColor Cyan
+    npm run test:grantly-engine
+    if ($LASTEXITCODE -ne 0) { throw 'Grantly engine tests failed.' }
     Write-Host '=== Frontend TypeScript check ===' -ForegroundColor Cyan
     npx tsc --noEmit
     if ($LASTEXITCODE -ne 0) { throw 'TypeScript check failed.' }

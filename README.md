@@ -1,8 +1,16 @@
-# ProofPath — Scholarship Information Auditor
+# GrantProof — Scholarship Research and Application Support
 
-ProofPath helps applicants review scholarship notices, FAQs, and public webpages against an application checklist. It identifies source-backed information, requirements with no validated evidence in the reviewed material, possible context-aware differences between sources, and questions that should be verified with the scholarship authority.
+GrantProof brings opportunity discovery, source-based scholarship audits, application tracking, and profile/document records into one student workflow. Applicants can compare curated examples with source-linked opportunities compiled from an audit, inspect evidence, and manage application next steps.
 
-The product is an information-audit assistant. It does not certify eligibility, establish that a source is authoritative, or guarantee that an application is complete.
+GrantProof is an information and organization assistant. It does not certify eligibility, establish that a source is authoritative, or guarantee that an application is complete.
+
+## Four workflows
+
+- **Opportunities** combines curated listings and source-linked audited scholarships. Eligibility is rule-based and insufficient information remains explicit.
+- **Audit New** reviews text-based PDFs and permitted public webpages against an editable checklist, then offers a direct handoff to the persisted scholarship record.
+- **Application Tracker** tracks saved opportunities and application checklists.
+- **Profile & Documents** stores user-provided profile facts and privately uploaded documents; an upload is not treated as verified.
+- **Source Registry** tracks candidate official sources, access-method review, ingestion history, evidence review, and publication into the existing opportunity catalogue.
 
 ## What it does
 
@@ -13,12 +21,13 @@ The product is an information-audit assistant. It does not certify eligibility, 
 - Compares claims only when their relevant cycle, applicant, date, currency, and payment-period context is sufficiently clear.
 - Produces prioritized verification actions and optional Gemini-assisted inquiry drafts tied to the selected report.
 - Preserves completed report history and source coverage for each analysis run.
-- Provides a presentation-only Shinchan Mode for the hackathon theme; it does not change audit results.
+- Uses one account profile for opportunity matching, saved scholarships, and application readiness.
+- Compiles only source-revalidated audit claims into requirement records; unsupported claims remain unresolved, and any reviewer override is stored separately from the original machine value.
 
 ## Project layout
 
 ```text
-ProofPath/
+GrantProof/
 ├── backend/
 │   ├── app/                 # API, extraction, analysis, persistence
 │   ├── migrations/          # Database schema migrations
@@ -92,12 +101,14 @@ This runs the backend regression suite, the frontend coverage-model tests, the T
 
 A quotation match verifies that text is present on the cited page. It does not prove that the AI interpretation is semantically correct or that the source is current, official, or applicable to an applicant. Failed sources are never treated as evidence that a requirement is absent. Missing support is described as **No validated evidence identified**.
 
-The current analysis worker uses FastAPI in-process background tasks and is intended for a single-instance prototype. Scanned/image-only PDFs are not supported. Project access uses browser-held capability tokens rather than user accounts. Review [Security and evidence](docs/security-and-evidence.md) before exposing the application publicly.
+The current analysis worker uses FastAPI in-process background tasks and is intended for a single-instance prototype. Scanned/image-only PDFs are not supported. Audit projects use browser-held capability tokens; authenticated project creation associates them with the account, and an authenticated handoff can claim an anonymous project. The source registry does not enable public ingestion until a reviewer has checked source permissions. Student document uploads remain unverified until separately reviewed. Review [Security and evidence](docs/security-and-evidence.md) before exposing the application publicly.
 
 ## Documentation
 
 - [Architecture](docs/architecture.md)
 - [Development and local commands](docs/development.md)
 - [Security and evidence rules](docs/security-and-evidence.md)
+- [Scholarship source registry](docs/source-registry.md)
 - [Validation scenarios](docs/validation-scenarios.md)
+- [Unified UX blueprint](docs/GRANTPROOF_UNIFIED_UX_BLUEPRINT.md)
 - [Synthetic sample data](sample-data/README.md)

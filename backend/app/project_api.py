@@ -6,20 +6,23 @@ import logging
 import os
 import secrets
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Header, HTTPException, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app.ai_extraction import extract_claims_for_sources_with_gemini
 from app.analysis_engine import REQUIREMENTS, build_multi_source_report
+from app.auth_api import get_current_user, get_optional_current_user
 from app.database import (
     AnalysisRun,
+    CompiledScholarshipFact,
     FindingClaim,
     ProjectRequirement,
     ProjectSource,
@@ -27,6 +30,10 @@ from app.database import (
     RunClaim,
     RunFinding,
     RunVerificationTask,
+    ScholarshipRecord,
+    ScholarshipRequirementRecord,
+    UnresolvedScholarshipClaim,
+    UserAccount,
     get_db,
     get_engine,
     get_session_factory,
@@ -38,6 +45,11 @@ from app.source_ingestion import (
     SourceMaterial,
     extract_pdf_source,
     fetch_url_source,
+)
+from app.requirement_compiler import (
+    SourceContext,
+    compile_verified_claims,
+    fact_supersession_statuses,
 )
 
 logger = logging.getLogger("proofpath.persistence")
@@ -331,6 +343,201 @@ def _persist_report_records(db: Session, project_id: str, run_id: str, report: A
         ))
 
 
+def _persist_compilation(
+    db: Session,
+    project: ResearchProject,
+    run_id: str,
+    claims: list[Any],
+    sources: list[SourceMaterial],
+    scholarship_name: str,
+    application_cycle: str | None,
+    applicant_category: str | None,
+) -> None:
+    contexts = [
+        SourceContext(
+            source_id=source.source_id,
+            source_name=source.source_name,
+            source_url=source.source_url,
+            page_texts=source.page_texts,
+        )
+        for source in sources
+    ]
+    compilation = compile_verified_claims(claims, contexts)
+    scholarship = db.scalar(
+        select(ScholarshipRecord).where(ScholarshipRecord.project_id == project.id)
+    )
+    if scholarship is None:
+        scholarship = ScholarshipRecord(
+            id=str(uuid.uuid4()),
+            owner_user_id=project.owner_user_id,
+            project_id=project.id,
+            title=scholarship_name,
+            category="other",
+            description="Compiled from source-validated ProofPath claims. Review the linked evidence before relying on any rule.",
+            provenance="proofpath_compiled",
+            is_demo=False,
+            application_cycle=application_cycle,
+        )
+        db.add(scholarship)
+        db.flush()
+    else:
+        scholarship.owner_user_id = project.owner_user_id
+        scholarship.title = scholarship_name
+        scholarship.application_cycle = application_cycle
+        scholarship.updated_at = utc_now()
+    public_urls = sorted({source.source_url for source in sources if source.source_url})
+    scholarship.source_url = public_urls[0] if len(public_urls) == 1 else None
+
+    prior_requirements = db.scalars(
+        select(ScholarshipRequirementRecord).where(
+            ScholarshipRequirementRecord.scholarship_id == scholarship.id,
+            ScholarshipRequirementRecord.compilation_status.in_({"compiled", "needs_review"}),
+        )
+    ).all()
+    for prior_requirement in prior_requirements:
+        prior_requirement.compilation_status = "superseded"
+
+    raw_claims = {claim.claim_id: claim for claim in claims if getattr(claim, "claim_id", None)}
+    for requirement in compilation.requirements:
+        compilation_status = (
+            "superseded" if requirement.is_disabled
+            else "needs_review" if requirement.needs_verification
+            else "compiled"
+        )
+        existing = db.scalar(
+            select(ScholarshipRequirementRecord).where(
+                ScholarshipRequirementRecord.scholarship_id == scholarship.id,
+                ScholarshipRequirementRecord.fingerprint == requirement.fingerprint
+            )
+        )
+        if existing is not None:
+            if existing.compilation_status == "superseded":
+                existing.compilation_status = compilation_status
+            continue
+        raw_claim = raw_claims.get(requirement.claim_id)
+        db.add(ScholarshipRequirementRecord(
+            id=requirement.id,
+            scholarship_id=scholarship.id,
+            project_id=project.id,
+            source_id=requirement.source_id,
+            claim_id=requirement.claim_id,
+            fingerprint=requirement.fingerprint,
+            requirement_key=requirement.requirement_key,
+            label=requirement.label,
+            field=requirement.field,
+            operator=requirement.operator,
+            expected_value=requirement.expected_value,
+            original_claim_text=requirement.original_claim_text,
+            required_document_id=requirement.required_document_id,
+            failure_action=requirement.failure_action,
+            validation_status=requirement.validation_status,
+            compilation_status=compilation_status,
+            source_url=requirement.source_url,
+            source_name=requirement.source_name,
+            quotation=requirement.quotation,
+            page_number=requirement.page_number,
+            application_cycle=requirement.application_cycle,
+            applicant_category=requirement.applicant_category,
+            normalized_value=requirement.normalized_value,
+            normalization_details=requirement.normalization_details,
+            expected_value_scale=requirement.expected_value_scale,
+            expected_period=requirement.expected_period,
+            expected_currency=requirement.expected_currency,
+            expected_as_of_date=requirement.expected_as_of_date,
+            original_machine_value=raw_claim.value if raw_claim else None,
+            compiler_version=requirement.compiler_version,
+        ))
+
+    for fact in compilation.scholarship_facts:
+        existing = db.scalar(
+            select(CompiledScholarshipFact).where(
+                CompiledScholarshipFact.fingerprint == fact.fingerprint
+            )
+        )
+        if existing is not None:
+            continue
+        db.add(CompiledScholarshipFact(
+            id=fact.id,
+            scholarship_id=scholarship.id,
+            project_id=project.id,
+            source_id=fact.source_id,
+            claim_id=fact.claim_id,
+            fingerprint=fact.fingerprint,
+            fact_type=fact.fact_type,
+            value=fact.value,
+            currency=fact.currency,
+            payment_period=fact.payment_period,
+            source_url=fact.source_url,
+            source_name=fact.source_name,
+            quotation=fact.quotation,
+            page_number=fact.page_number,
+            validation_status=fact.validation_status,
+            original_claim_text=fact.original_claim_text,
+            application_cycle=fact.application_cycle,
+            applicant_category=fact.applicant_category,
+            compiler_version=fact.compiler_version,
+        ))
+
+    for unresolved in compilation.unresolved_claims:
+        db.add(UnresolvedScholarshipClaim(
+            id=str(uuid.uuid4()),
+            scholarship_id=scholarship.id,
+            project_id=project.id,
+            run_id=run_id,
+            claim_id=unresolved.claim_id,
+            source_id=unresolved.source_id,
+            claim_text=unresolved.claim_text,
+            quotation=unresolved.quotation,
+            reason=unresolved.reason,
+        ))
+
+    db.flush()
+    compiled_facts = db.scalars(
+        select(CompiledScholarshipFact).where(
+            CompiledScholarshipFact.scholarship_id == scholarship.id,
+            (CompiledScholarshipFact.application_cycle == application_cycle)
+            | (CompiledScholarshipFact.application_cycle.is_(None)),
+        )
+    ).all()
+    fact_statuses = fact_supersession_statuses(compiled_facts)
+    active_facts = [
+        fact for fact in compiled_facts
+        if not fact_statuses.get(fact.fingerprint, (False, False, None))[0]
+        and not fact_statuses.get(fact.fingerprint, (False, False, None))[1]
+    ]
+    amounts = {
+        (fact.value, fact.currency, fact.payment_period)
+        for fact in active_facts
+        if fact.fact_type == "award_amount"
+    }
+    scholarship.amount = None
+    scholarship.currency = None
+    if len(amounts) == 1:
+        raw_amount, currency, _payment_period = next(iter(amounts))
+        try:
+            amount = Decimal(raw_amount)
+        except InvalidOperation:
+            amount = None
+        if amount is not None and amount.is_finite() and amount >= 0:
+            scholarship.amount = amount
+            scholarship.currency = currency
+
+    deadlines = {
+        fact.value
+        for fact in active_facts
+        if fact.fact_type == "deadline"
+    }
+    scholarship.deadline = None
+    if len(deadlines) == 1:
+        raw_deadline = next(iter(deadlines))
+        try:
+            parsed_deadline = date.fromisoformat(raw_deadline)
+        except ValueError:
+            parsed_deadline = None
+        if parsed_deadline is not None and parsed_deadline.isoformat() == raw_deadline:
+            scholarship.deadline = raw_deadline
+
+
 def recover_interrupted_runs() -> None:
     """Mark in-process jobs interrupted by a server restart; preserve completed reports."""
     factory = get_session_factory()
@@ -434,6 +641,16 @@ def process_analysis_run(run_id: str) -> None:
             "message": " ".join(warnings),
         }
         _persist_report_records(db, project.id, run.id, report)
+        _persist_compilation(
+            db,
+            project,
+            run.id,
+            report.claims,
+            source_materials,
+            snapshot["scholarship_name"],
+            snapshot.get("target_application_cycle"),
+            snapshot.get("applicant_category"),
+        )
         run.status = "completed"
         run.report_json = report_json
         run.error_message = None
@@ -479,12 +696,17 @@ def persistence_status(db: Session = Depends(get_db)) -> dict[str, Any]:
 
 
 @router.post("/projects", status_code=201)
-def create_project(payload: ProjectInput, db: Session = Depends(get_db)) -> dict[str, Any]:
+def create_project(
+    payload: ProjectInput,
+    user: UserAccount | None = Depends(get_optional_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
     scholarship_name, keys, selected = _validate_project_input(payload)
     raw_token = secrets.token_urlsafe(32)
     project = ResearchProject(
         id=str(uuid.uuid4()),
         access_token_hash=hashlib.sha256(raw_token.encode("utf-8")).hexdigest(),
+        owner_user_id=user.id if user else None,
         scholarship_name=scholarship_name,
         target_application_cycle=(payload.target_application_cycle or "").strip()[:80] or None,
         applicant_category=(payload.applicant_category or "").strip()[:120] or None,
@@ -510,6 +732,46 @@ def get_project(
 ) -> dict[str, Any]:
     project = _authorized_project(db, project_id, x_project_token)
     return _project_payload(db, project)
+
+
+@router.post("/projects/{project_id}/claim")
+def claim_project_for_user(
+    project_id: str,
+    x_project_token: str | None = Header(default=None, alias="X-Project-Token"),
+    user: UserAccount = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, str | None]:
+    project = _authorized_project(db, project_id, x_project_token)
+    claimed_project = db.execute(
+        update(ResearchProject)
+        .where(
+            ResearchProject.id == project.id,
+            or_(ResearchProject.owner_user_id.is_(None), ResearchProject.owner_user_id == user.id),
+        )
+        .values(owner_user_id=user.id)
+    )
+    if claimed_project.rowcount != 1:
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+    scholarship_id = db.scalar(
+        select(ScholarshipRecord.id).where(ScholarshipRecord.project_id == project.id)
+    )
+    if scholarship_id is not None:
+        claimed_scholarship = db.execute(
+            update(ScholarshipRecord)
+            .where(
+                ScholarshipRecord.id == scholarship_id,
+                or_(ScholarshipRecord.owner_user_id.is_(None), ScholarshipRecord.owner_user_id == user.id),
+            )
+            .values(owner_user_id=user.id)
+        )
+        if claimed_scholarship.rowcount != 1:
+            raise HTTPException(status_code=404, detail="Project not found.")
+    db.commit()
+    return {
+        "project_id": project.id,
+        "scholarship_id": scholarship_id,
+    }
 
 
 @router.patch("/projects/{project_id}")
@@ -762,6 +1024,143 @@ def get_latest_report(
         "current_input_version": project.input_version,
         "created_at": _now_iso(run.completed_at or run.created_at),
         "report": run.report_json,
+    }
+
+
+@router.get("/projects/{project_id}/compiled-requirements")
+def get_compiled_requirements(
+    project_id: str,
+    x_project_token: str | None = Header(default=None, alias="X-Project-Token"),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    project = _authorized_project(db, project_id, x_project_token)
+    scholarship = db.scalar(
+        select(ScholarshipRecord).where(ScholarshipRecord.project_id == project.id)
+    )
+    if scholarship is None:
+        return {
+            "scholarship_id": None,
+            "requirements": [],
+            "facts": [],
+            "active_facts": [],
+            "history": {"requirements": [], "facts": []},
+            "unresolved_claims": [],
+        }
+
+    requirements = db.scalars(
+        select(ScholarshipRequirementRecord)
+        .where(
+            ScholarshipRequirementRecord.scholarship_id == scholarship.id,
+            ScholarshipRequirementRecord.compilation_status.in_({"compiled", "needs_review"}),
+        )
+        .order_by(ScholarshipRequirementRecord.created_at, ScholarshipRequirementRecord.id)
+    ).all()
+    historical_requirements = db.scalars(
+        select(ScholarshipRequirementRecord)
+        .where(
+            ScholarshipRequirementRecord.scholarship_id == scholarship.id,
+            ScholarshipRequirementRecord.compilation_status.in_({"disabled", "superseded"}),
+        )
+        .order_by(ScholarshipRequirementRecord.created_at, ScholarshipRequirementRecord.id)
+    ).all()
+    facts = db.scalars(
+        select(CompiledScholarshipFact)
+        .where(CompiledScholarshipFact.scholarship_id == scholarship.id)
+        .order_by(CompiledScholarshipFact.created_at, CompiledScholarshipFact.id)
+    ).all()
+    fact_statuses = fact_supersession_statuses(facts)
+    unresolved = []
+    if project.latest_completed_run_id:
+        unresolved = db.scalars(
+            select(UnresolvedScholarshipClaim)
+            .where(
+                UnresolvedScholarshipClaim.project_id == project.id,
+                UnresolvedScholarshipClaim.run_id == project.latest_completed_run_id,
+            )
+            .order_by(UnresolvedScholarshipClaim.created_at, UnresolvedScholarshipClaim.id)
+        ).all()
+
+    def serialize_requirement(item: ScholarshipRequirementRecord) -> dict[str, Any]:
+        return {
+            "id": item.id,
+            "fingerprint": item.fingerprint,
+            "requirement_key": item.requirement_key,
+            "label": item.label,
+            "field": item.field,
+            "operator": item.operator,
+            "expected_value": item.expected_value,
+            "original_claim_text": item.original_claim_text,
+            "original_machine_value": item.original_machine_value,
+            "normalized_value": item.normalized_value,
+            "normalization_details": item.normalization_details,
+            "source_id": item.source_id,
+            "source_name": item.source_name,
+            "source_url": item.source_url,
+            "quotation": item.quotation,
+            "page_number": item.page_number,
+            "validation_status": item.validation_status,
+            "compilation_status": item.compilation_status,
+            "application_cycle": item.application_cycle,
+            "applicant_category": item.applicant_category,
+            "compiler_version": item.compiler_version,
+            "reviewer_override": item.reviewer_override,
+            "reviewed_at": _now_iso(item.reviewed_at),
+            "review_reason": item.review_reason,
+        }
+
+    def serialize_fact(item: CompiledScholarshipFact) -> dict[str, Any]:
+        is_disabled, needs_verification, verification_note = fact_statuses.get(
+            item.fingerprint,
+            (False, False, None),
+        )
+        return {
+            "id": item.id,
+            "fact_type": item.fact_type,
+            "value": item.value,
+            "currency": item.currency,
+            "payment_period": item.payment_period,
+            "source_id": item.source_id,
+            "source_name": item.source_name,
+            "source_url": item.source_url,
+            "quotation": item.quotation,
+            "page_number": item.page_number,
+            "validation_status": item.validation_status,
+            "application_cycle": item.application_cycle,
+            "applicant_category": item.applicant_category,
+            "compiler_version": item.compiler_version,
+            "is_disabled": is_disabled,
+            "needs_verification": needs_verification,
+            "verification_note": verification_note,
+        }
+
+    active_facts = [
+        item for item in facts
+        if not fact_statuses.get(item.fingerprint, (False, False, None))[0]
+        and not fact_statuses.get(item.fingerprint, (False, False, None))[1]
+    ]
+    historical_facts = [
+        item for item in facts
+        if fact_statuses.get(item.fingerprint, (False, False, None))[0]
+    ]
+    return {
+        "scholarship_id": scholarship.id,
+        "requirements": [serialize_requirement(item) for item in requirements],
+        "facts": [serialize_fact(item) for item in facts],
+        "active_facts": [serialize_fact(item) for item in active_facts],
+        "history": {
+            "requirements": [serialize_requirement(item) for item in historical_requirements],
+            "facts": [serialize_fact(item) for item in historical_facts],
+        },
+        "unresolved_claims": [
+            {
+                "claim_id": item.claim_id,
+                "source_id": item.source_id,
+                "claim_text": item.claim_text,
+                "quotation": item.quotation,
+                "reason": item.reason,
+            }
+            for item in unresolved
+        ],
     }
 
 
