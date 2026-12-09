@@ -9,9 +9,11 @@ from unittest.mock import patch
 
 import pymupdf
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from app import database
 from app.ai_extraction import ExtractedClaim, GeminiExtraction
+from app.database import CompiledScholarshipFact, RunClaim, ScholarshipRecord
 from app.main import app
 
 
@@ -40,6 +42,16 @@ class Phase5PersistenceTests(unittest.TestCase):
         document.close()
         return data
 
+    @staticmethod
+    def pdf_pages_bytes(texts: list[str]) -> bytes:
+        document = pymupdf.open()
+        for text in texts:
+            page = document.new_page()
+            page.insert_text((72, 72), text)
+        data = document.tobytes()
+        document.close()
+        return data
+
     def create_project(self):
         response = self.client.post("/api/projects", json={
             "scholarship_name": "Phase Five Demo Scholarship",
@@ -52,8 +64,7 @@ class Phase5PersistenceTests(unittest.TestCase):
         payload = response.json()
         return payload["project"], payload["access_token"]
 
-    def add_pdf(self, project_id: str, token: str):
-        text = "Applications must be submitted by 15 December 2026."
+    def add_pdf(self, project_id: str, token: str, text: str = "Applications must be submitted by 15 December 2026."):
         response = self.client.post(
             f"/api/projects/{project_id}/sources",
             headers={"X-Project-Token": token},
@@ -62,6 +73,16 @@ class Phase5PersistenceTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()["sources"][0], text
+
+    def add_pdf_pages(self, project_id: str, token: str, pages: list[str]):
+        response = self.client.post(
+            f"/api/projects/{project_id}/sources",
+            headers={"X-Project-Token": token},
+            files={"files": ("facts-notice.pdf", self.pdf_pages_bytes(pages), "application/pdf")},
+            data={"urls_json": "[]"},
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        return response.json()["sources"][0]
 
     def mocked_extraction(self, sources, model_name=None, **kwargs):
         source = sources[0]
@@ -99,6 +120,12 @@ class Phase5PersistenceTests(unittest.TestCase):
         loaded = self.client.get(f"/api/projects/{project['id']}", headers={"X-Project-Token": token})
         self.assertEqual(loaded.status_code, 200, loaded.text)
         self.assertEqual(len(loaded.json()["sources"]), 1)
+        compiled = self.client.get(
+            f"/api/projects/{project['id']}/compiled-requirements",
+            headers={"X-Project-Token": token},
+        )
+        self.assertEqual(compiled.status_code, 200, compiled.text)
+        self.assertIsNone(compiled.json()["scholarship_id"])
         deadline_requirement = next(item for item in loaded.json()["requirements"] if item["requirement_key"] == "application_deadline")
         self.assertEqual(deadline_requirement["selected_subfields"], ["Closing date"])
 
@@ -130,12 +157,292 @@ class Phase5PersistenceTests(unittest.TestCase):
         self.assertEqual(payload["report"]["claim_count"], 1)
         self.assertEqual(payload["report"]["claims"][0]["validation_status"], "exact_match")
 
+        compiled = self.client.get(
+            f"/api/projects/{project['id']}/compiled-requirements",
+            headers={"X-Project-Token": token},
+        )
+        self.assertEqual(compiled.status_code, 200, compiled.text)
+        self.assertEqual(compiled.json()["facts"][0]["fact_type"], "deadline")
+        self.assertEqual(compiled.json()["facts"][0]["quotation"], "Applications must be submitted by 15 December 2026.")
+
+        with database.get_session_factory()() as db:
+            scholarship = db.scalar(
+                select(ScholarshipRecord).where(ScholarshipRecord.project_id == project["id"])
+            )
+        self.assertIsNotNone(scholarship)
+        self.assertEqual(compiled.json()["scholarship_id"], scholarship.id)
+        with database.get_session_factory()() as db:
+            facts = db.scalars(
+                select(CompiledScholarshipFact).where(
+                    CompiledScholarshipFact.scholarship_id == scholarship.id
+                )
+            ).all()
+        self.assertEqual(scholarship.deadline, "2026-12-15")
+        self.assertEqual(len(facts), 1)
+        self.assertEqual(facts[0].fact_type, "deadline")
+        self.assertEqual(facts[0].validation_status, "exact_match")
+
         history = self.client.get(
             f"/api/projects/{project['id']}/analysis-runs",
             headers={"X-Project-Token": token},
         )
         self.assertEqual(history.status_code, 200)
         self.assertEqual(len(history.json()["runs"]), 1)
+
+    def test_new_compilation_supersedes_requirements_absent_from_current_run(self):
+        from app.analysis_engine import VerifiedClaim
+        from app.database import ProjectSource, ResearchProject, ScholarshipRequirementRecord
+        from app.project_api import _persist_compilation, _row_to_source
+
+        project, token = self.create_project()
+        source_text = (
+            "Applicants residing in Karnataka may apply. "
+            "Annual family income must be at most INR 5 lakh."
+        )
+        source, _ = self.add_pdf(project["id"], token, source_text)
+        residency_quote = "Applicants residing in Karnataka may apply."
+        income_quote = "Annual family income must be at most INR 5 lakh."
+
+        def claim(claim_id: str, quote: str, subfield: str, value_type: str, value: str | None, unit: str | None):
+            return VerifiedClaim(
+                claim_id=claim_id,
+                requirement_key="eligibility",
+                requirement_name="Eligibility criteria",
+                source_name=source["source_name"],
+                subfield=subfield,
+                claim_text=quote,
+                page_number=1,
+                quotation=quote,
+                validation_status="exact_match",
+                value_type=value_type,
+                value=value,
+                currency="INR" if value_type == "money" else None,
+                unit_or_period=unit,
+                application_cycle="2026-27",
+                applicant_category=None,
+                date_role=None,
+                source_id=source["id"],
+                source_url=source.get("source_url"),
+            )
+
+        residency_claim = claim(
+            "residency-claim", residency_quote, "Residency", "text", None, None,
+        )
+        income_claim = claim(
+            "income-claim", income_quote, "Annual family income", "money", "5", "lakh per annum",
+        )
+
+        with database.get_session_factory()() as db:
+            project_row = db.get(ResearchProject, project["id"])
+            source_row = db.get(ProjectSource, source["id"])
+            source_material = _row_to_source(source_row)
+            _persist_compilation(
+                db, project_row, "run-1", [residency_claim], [source_material],
+                project["scholarship_name"], "2026-27", None,
+            )
+            db.commit()
+            _persist_compilation(
+                db, project_row, "run-2", [income_claim], [source_material],
+                project["scholarship_name"], "2026-27", None,
+            )
+            db.commit()
+            requirements = db.scalars(
+                select(ScholarshipRequirementRecord).where(
+                    ScholarshipRequirementRecord.project_id == project["id"]
+                )
+            ).all()
+            status_by_field = {item.field: item.compilation_status for item in requirements}
+            self.assertEqual(status_by_field, {"state": "superseded", "familyIncome": "compiled"})
+
+        response = self.client.get(
+            f"/api/projects/{project['id']}/compiled-requirements",
+            headers={"X-Project-Token": token},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([item["field"] for item in response.json()["requirements"]], ["familyIncome"])
+        self.assertEqual(
+            [(item["field"], item["compilation_status"]) for item in response.json()["history"]["requirements"]],
+            [("state", "superseded")],
+        )
+
+        with database.get_session_factory()() as db:
+            project_row = db.get(ResearchProject, project["id"])
+            _persist_compilation(
+                db, project_row, "run-3", [income_claim], [source_material],
+                project["scholarship_name"], "2026-27", None,
+            )
+            db.commit()
+            all_requirements = db.scalars(
+                select(ScholarshipRequirementRecord).where(
+                    ScholarshipRequirementRecord.project_id == project["id"]
+                )
+            ).all()
+        self.assertEqual(len(all_requirements), 2)
+        self.assertEqual(
+            sum(item.compilation_status == "compiled" for item in all_requirements),
+            1,
+        )
+
+    def test_income_unit_conflict_is_persisted_with_review_evidence(self):
+        from app.analysis_engine import VerifiedClaim
+        from app.database import ProjectSource, ResearchProject, ScholarshipRequirementRecord
+        from app.project_api import _persist_compilation, _row_to_source
+
+        project, token = self.create_project()
+        quote = "Annual family income must not exceed INR 5 lakh."
+        source, _ = self.add_pdf(project["id"], token, quote)
+        claim = VerifiedClaim(
+            claim_id="income-unit-conflict",
+            requirement_key="eligibility",
+            requirement_name="Eligibility criteria",
+            source_name=source["source_name"],
+            subfield="Annual family income",
+            claim_text=quote,
+            page_number=1,
+            quotation=quote,
+            validation_status="exact_match",
+            value_type="money",
+            value="5",
+            currency="INR",
+            unit_or_period="rupees per annum",
+            application_cycle="2026-27",
+            applicant_category=None,
+            date_role=None,
+            source_id=source["id"],
+            source_url=source.get("source_url"),
+        )
+
+        with database.get_session_factory()() as db:
+            project_row = db.get(ResearchProject, project["id"])
+            source_row = db.get(ProjectSource, source["id"])
+            _persist_compilation(
+                db,
+                project_row,
+                "review-run",
+                [claim],
+                [_row_to_source(source_row)],
+                project["scholarship_name"],
+                "2026-27",
+                None,
+            )
+            db.commit()
+            stored = db.scalar(
+                select(ScholarshipRequirementRecord).where(
+                    ScholarshipRequirementRecord.project_id == project["id"]
+                )
+            )
+            self.assertEqual(stored.compilation_status, "needs_review")
+            self.assertEqual(stored.original_machine_value, "5")
+            self.assertEqual(stored.normalized_value, "500000")
+            self.assertEqual(stored.quotation, quote)
+            self.assertEqual(stored.normalization_details["extracted_unit"], "rupees per annum")
+            self.assertIn("conflicts with the source-derived", stored.normalization_details["verification_note"])
+            scholarship = db.scalar(
+                select(ScholarshipRecord).where(ScholarshipRecord.project_id == project["id"])
+            )
+            self.assertIsNone(scholarship.amount)
+            self.assertIsNone(scholarship.deadline)
+
+        response = self.client.get(
+            f"/api/projects/{project['id']}/compiled-requirements",
+            headers={"X-Project-Token": token},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        requirement = response.json()["requirements"][0]
+        self.assertEqual(requirement["compilation_status"], "needs_review")
+        self.assertEqual(requirement["original_machine_value"], "5")
+        self.assertEqual(requirement["normalized_value"], "500000")
+        self.assertEqual(requirement["normalization_details"]["extracted_unit"], "rupees per annum")
+        self.assertEqual(requirement["quotation"], quote)
+        self.assertIn("conflicts with the source-derived", requirement["normalization_details"]["verification_note"])
+
+    def test_superseded_facts_are_separate_from_current_values_and_idempotent(self):
+        from app.analysis_engine import VerifiedClaim
+        from app.database import CompiledScholarshipFact, ProjectSource, ResearchProject, ScholarshipRecord
+        from app.project_api import _persist_compilation, _row_to_source
+
+        project, token = self.create_project()
+        source_texts = [
+            "Original 2024-25 award amount: INR 100000.",
+            "Revised 2026-27 award amount: INR 200000.",
+            "Original 2024-25 application deadline: 2025-10-15.",
+            "Extended 2026-27 application deadline: 2026-12-15.",
+        ]
+        source = self.add_pdf_pages(project["id"], token, source_texts)
+
+        def claim(claim_id, requirement_key, quote, value_type, value, cycle, page_number, currency=None, unit=None, date_role=None):
+            return VerifiedClaim(
+                claim_id=claim_id,
+                requirement_key=requirement_key,
+                requirement_name="Scholarship details",
+                source_name=source["source_name"],
+                subfield="Award amount" if requirement_key == "scholarship_amount" else "Closing date",
+                claim_text=quote,
+                page_number=page_number,
+                quotation=quote,
+                validation_status="exact_match",
+                value_type=value_type,
+                value=value,
+                currency=currency,
+                unit_or_period=unit,
+                application_cycle=cycle,
+                applicant_category=None,
+                date_role=date_role,
+                source_id=source["id"],
+                source_url=source.get("source_url"),
+            )
+
+        old_claims = [
+            claim("old-award", "scholarship_amount", source_texts[0], "money", "100000", "2024-25", 1, "INR"),
+            claim("old-deadline", "application_deadline", source_texts[2], "date", "2025-10-15", "2024-25", 3, date_role="closing"),
+        ]
+        current_claims = [
+            claim("new-award", "scholarship_amount", source_texts[1], "money", "200000", "2026-27", 2, "INR"),
+            claim("new-deadline", "application_deadline", source_texts[3], "date", "2026-12-15", "2026-27", 4, date_role="closing"),
+        ]
+
+        with database.get_session_factory()() as db:
+            project_row = db.get(ResearchProject, project["id"])
+            source_row = db.get(ProjectSource, source["id"])
+            material = _row_to_source(source_row)
+            _persist_compilation(
+                db, project_row, "old-facts", old_claims, [material],
+                project["scholarship_name"], "2024-25", None,
+            )
+            db.commit()
+            _persist_compilation(
+                db, project_row, "current-facts", current_claims, [material],
+                project["scholarship_name"], "2026-27", None,
+            )
+            db.commit()
+            _persist_compilation(
+                db, project_row, "retry-current-facts", current_claims, [material],
+                project["scholarship_name"], "2026-27", None,
+            )
+            db.commit()
+            scholarship = db.scalar(select(ScholarshipRecord).where(ScholarshipRecord.project_id == project["id"]))
+            facts = db.scalars(
+                select(CompiledScholarshipFact).where(CompiledScholarshipFact.scholarship_id == scholarship.id)
+            ).all()
+            self.assertEqual(scholarship.amount, 200000)
+            self.assertEqual(scholarship.deadline, "2026-12-15")
+            self.assertEqual(len(facts), 4)
+
+        response = self.client.get(
+            f"/api/projects/{project['id']}/compiled-requirements",
+            headers={"X-Project-Token": token},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual(len(payload["facts"]), 4)
+        self.assertEqual(
+            {(fact["fact_type"], fact["value"]) for fact in payload["active_facts"]},
+            {("award_amount", "200000"), ("deadline", "2026-12-15")},
+        )
+        self.assertEqual(
+            {(fact["fact_type"], fact["value"]) for fact in payload["history"]["facts"]},
+            {("award_amount", "100000"), ("deadline", "2025-10-15")},
+        )
 
     def test_edit_marks_last_report_outdated_but_preserves_it(self):
         project, token = self.create_project()
@@ -160,6 +467,33 @@ class Phase5PersistenceTests(unittest.TestCase):
         self.assertEqual(report.status_code, 200)
         self.assertTrue(report.json()["is_outdated"])
         self.assertEqual(report.json()["report"]["scholarship_name"], "Phase Five Demo Scholarship")
+
+    def test_compilation_failure_rolls_back_report_records_and_marks_run_failed(self):
+        project, token = self.create_project()
+        self.add_pdf(project["id"], token)
+        with (
+            patch("app.project_api.extract_claims_for_sources_with_gemini", side_effect=self.mocked_extraction),
+            patch("app.project_api._persist_compilation", side_effect=RuntimeError("compiler persistence failed")),
+        ):
+            started = self.client.post(
+                f"/api/projects/{project['id']}/analysis-runs",
+                headers={"X-Project-Token": token},
+            )
+        self.assertEqual(started.status_code, 202, started.text)
+        run_id = started.json()["run_id"]
+
+        run_response = self.client.get(
+            f"/api/projects/{project['id']}/analysis-runs/{run_id}",
+            headers={"X-Project-Token": token},
+        )
+        self.assertEqual(run_response.json()["status"], "failed")
+        with database.get_session_factory()() as db:
+            claims = db.scalars(select(RunClaim).where(RunClaim.run_id == run_id)).all()
+            scholarship = db.scalar(
+                select(ScholarshipRecord).where(ScholarshipRecord.project_id == project["id"])
+            )
+        self.assertEqual(claims, [])
+        self.assertIsNone(scholarship)
 
     def test_inquiry_draft_uses_only_validated_claims_from_selected_completed_run(self):
         project, token = self.create_project()

@@ -21,6 +21,11 @@
 
 - Project creation issues a high-entropy capability token. The database stores its SHA-256 hash; project endpoints require the token in `X-Project-Token`.
 - The browser stores the token in local storage so the project can be reopened in that browser. Anyone who obtains the token can access that project. This is a prototype access model, not account-based authentication.
+- Grantly accounts use Argon2id password hashes and opaque, hashed, expiring sessions in an HttpOnly cookie. Unsafe authenticated requests also require a CSRF token. Cookie security defaults to `Secure`; disable it only for local HTTP development.
+- Credentialed CORS is restricted to configured `CORS_ORIGINS`. Configure exact production origins and use HTTPS.
+- Grantly document records contain metadata and status only; the application does not accept or store document uploads and does not independently verify them.
+- Grantly's six demo opportunities are fictional and labeled as such. Recommendation fit is deterministic guidance, not an award probability.
+- Reviewer overrides to source-compiled requirements retain the original machine value, reviewer, timestamp, and reason separately.
 - Extracted source text and report snapshots are stored in the database. Original PDF binaries are not retained.
 - Back up the database before upgrades or moving between project bundles. Do not commit `.env`, local database files, or access tokens.
 
@@ -29,7 +34,7 @@
 - Up to three source inputs per audit.
 - Text-based PDFs only; scanned/image-only and encrypted PDFs are not supported.
 - PDF size, page count, and extracted-text limits are enforced by the backend.
-- Web sources are limited to supported HTTP/HTTPS content types. Redirects, credential-bearing URLs, private IPs, loopback, link-local, and non-public destinations are rejected.
+- Web sources are limited to supported HTTP/HTTPS content types. Redirects, credential-bearing URLs, private IPs, loopback, link-local, and non-public destinations are rejected. The public IP resolved during validation is pinned for the outbound connection to prevent DNS rebinding.
 - Webpage references use page 1 because HTML pages do not have PDF page numbers.
 
-These controls are prototype safeguards. A public deployment should add strict outbound network egress controls, a durable worker, operational monitoring, backups, and an account/authorization model appropriate to its users.
+These controls are prototype safeguards. A public deployment should add strict outbound network egress controls, a durable worker, operational monitoring, backups, and deployment-specific PostgreSQL migration validation.

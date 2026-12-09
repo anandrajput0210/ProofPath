@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import SourceCoverageMapView from './components/SourceCoverageMap';
+import GrantlyWorkspace, { type AuditHandoff, type GrantProofWorkflow } from './components/GrantlyWorkspace';
 import type { ChangeEvent, DragEvent } from 'react';
 import {
   AlertCircle,
@@ -344,7 +345,7 @@ function comparisonStatus(claims: VerifiedClaim[]): 'potential_difference' | 'al
   return 'aligned';
 }
 
-function VersionComparisonMatrix({ report, shinchanMode }: { report: AuditResult; shinchanMode: boolean }) {
+function VersionComparisonMatrix({ report }: { report: AuditResult }) {
   const hasMultipleSources = report.sources.length > 1;
   const rows = report.requirements.map((requirement) => ({
     requirement,
@@ -359,7 +360,7 @@ function VersionComparisonMatrix({ report, shinchanMode }: { report: AuditResult
         <span className="muted-label">{report.sources.length} source(s) · {report.claims.length} accepted claim(s)</span>
       </div>
       {!hasMultipleSources ? (
-        <div className="matrix-empty"><AlertCircle size={17} /><span>{shinchanMode ? 'One document in the ring so far! Add another source to compare versions. Current claims remain inspectable in Evidence.' : 'Add at least two sources to compare versions. Current claims remain inspectable in Evidence.'}</span></div>
+        <div className="matrix-empty"><AlertCircle size={17} /><span>Add at least two sources to compare versions. Current claims remain inspectable in Evidence.</span></div>
       ) : (
         <div className="version-matrix-wrap">
           <table className="version-matrix-table">
@@ -442,6 +443,8 @@ function EvidenceCard({ claim }: { claim: VerifiedClaim }) {
 export default function App() {
   const inputRef = useRef<HTMLInputElement>(null);
   const evidenceDisclosureRef = useRef<HTMLDetailsElement>(null);
+  const [workflow, setWorkflow] = useState<GrantProofWorkflow | 'audit'>('opportunities');
+  const [auditHandoff, setAuditHandoff] = useState<AuditHandoff | null>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [urls, setUrls] = useState<string[]>([]);
   const [urlDraft, setUrlDraft] = useState('');
@@ -463,7 +466,6 @@ export default function App() {
   const [savedSources, setSavedSources] = useState<SavedSource[]>([]);
   const [runHistory, setRunHistory] = useState<RunSummary[]>([]);
   const [currentRunId, setCurrentRunId] = useState<string | null>(null);
-  const [shinchanMode, setShinchanMode] = useState(() => localStorage.getItem('proofpath.shinchanMode') === 'on');
   const [draftingKey, setDraftingKey] = useState<string | null>(null);
   const [draftModal, setDraftModal] = useState<{ requirementName: string; subfieldName: string | null; subject: string; body: string; hasValidatedEvidence: boolean; evidenceReferences: Array<{ source_name: string; page_number: number; quotation: string; validation_status: string }> } | null>(null);
   const [draftError, setDraftError] = useState('');
@@ -497,14 +499,10 @@ export default function App() {
       .catch((err: unknown) => {
         if (!active) return;
         setConfig(null);
-        setConfigError(err instanceof Error ? err.message : 'Could not connect to the ProofPath API.');
+        setConfigError(err instanceof Error ? err.message : 'Could not connect to the GrantProof API.');
       });
     return () => { active = false; };
   }, []);
-
-  useEffect(() => {
-    localStorage.setItem('proofpath.shinchanMode', shinchanMode ? 'on' : 'off');
-  }, [shinchanMode]);
 
   useEffect(() => {
     if (!draftModal) return;
@@ -596,13 +594,26 @@ export default function App() {
   async function projectRequest(path: string, reference: ProjectRef, init: RequestInit = {}) {
     const headers = new Headers(init.headers || {});
     headers.set('X-Project-Token', reference.token);
-    const response = await fetch(`${API_BASE}${path}`, { ...init, headers });
+    const response = await fetch(`${API_BASE}${path}`, { ...init, headers, credentials: 'include' });
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
       const detail = typeof payload.detail === 'string' ? payload.detail : `Project request failed (${response.status}).`;
       throw new Error(detail);
     }
     return payload;
+  }
+
+  async function loadAuditHandoff(reference: ProjectRef) {
+    const payload = await projectRequest(`/api/projects/${reference.id}/compiled-requirements`, reference);
+    if (typeof payload.scholarship_id !== 'string' || !payload.scholarship_id) {
+      setAuditHandoff(null);
+      return;
+    }
+    setAuditHandoff({
+      projectId: reference.id,
+      projectToken: reference.token,
+      scholarshipId: payload.scholarship_id,
+    });
   }
 
   async function refreshHistory(reference: ProjectRef) {
@@ -661,6 +672,11 @@ export default function App() {
         setResult(reportPayload.report as AuditResult);
         setReportStale(Boolean(reportPayload.is_outdated));
         setCurrentRunId(reportPayload.run_id);
+        try {
+          await loadAuditHandoff(currentRef);
+        } catch (handoffError) {
+          setError(`The report is ready, but its opportunity link could not be loaded: ${handoffError instanceof Error ? handoffError.message : 'Unexpected response.'}`);
+        }
         setView('report');
         if (activeRunError) setError(`${activeRunError} The last successful report is still available below.`);
       } catch {
@@ -682,6 +698,11 @@ export default function App() {
       setResult(payload.report as AuditResult);
       setCurrentRunId(runId);
       setReportStale(Boolean(payload.is_outdated));
+      try {
+        await loadAuditHandoff(activeProject);
+      } catch (handoffError) {
+        setError(`The report is ready, but its opportunity link could not be loaded: ${handoffError instanceof Error ? handoffError.message : 'Unexpected response.'}`);
+      }
       setView('report');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load the selected report.');
@@ -726,6 +747,7 @@ export default function App() {
     setRunHistory([]);
     setCurrentRunId(null);
     setReportStale(false);
+    setAuditHandoff(null);
     setError('');
     setScholarshipName('');
     setTargetCycle('');
@@ -763,8 +785,25 @@ export default function App() {
         selected_subfields: selectedSubfields,
       };
       if (!reference) {
+        const authResponse = await fetch(`${API_BASE}/api/auth/me`, { credentials: 'include' });
+        let csrfToken = '';
+        if (authResponse.ok) {
+          const authPayload = await authResponse.json() as { csrf_token?: unknown };
+          if (typeof authPayload.csrf_token !== 'string' || !authPayload.csrf_token) {
+            throw new Error('Could not retrieve the CSRF token for the authenticated project request.');
+          }
+          csrfToken = authPayload.csrf_token;
+        } else if (authResponse.status !== 401) {
+          throw new Error(`Could not verify the current session (HTTP ${authResponse.status}).`);
+        }
         const createResponse = await fetch(`${API_BASE}/api/projects`, {
-          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(projectInput),
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(csrfToken ? { 'X-CSRF-Token': csrfToken } : {}),
+          },
+          credentials: 'include',
+          body: JSON.stringify(projectInput),
         });
         const createPayload = await createResponse.json().catch(() => ({}));
         if (!createResponse.ok) throw new Error(typeof createPayload.detail === 'string' ? createPayload.detail : 'Could not create the saved project.');
@@ -815,9 +854,14 @@ export default function App() {
       await refreshHistory(reference);
       const projectPayload = await projectRequest(`/api/projects/${reference.id}`, reference);
       setSavedSources(projectPayload.sources || []);
+      try {
+        await loadAuditHandoff(reference);
+      } catch (handoffError) {
+        setError(`The audit report is ready, but its opportunity link could not be loaded: ${handoffError instanceof Error ? handoffError.message : 'Unexpected response.'}`);
+      }
       setView('report');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unexpected error while contacting ProofPath API.');
+      setError(err instanceof Error ? err.message : 'Unexpected error while contacting the GrantProof API.');
       setView(result ? 'report' : 'setup');
       if (reference) {
         try { await refreshHistory(reference); } catch { /* Keep the analysis error visible. */ }
@@ -883,25 +927,29 @@ export default function App() {
   const findingsClaimCount = groupedFindings.reduce((total, item) => total + item.claimIds.length, 0);
 
   return (
-    <main className={`shell ${shinchanMode ? 'shinchan-mode' : ''}`}>
-      <nav className="nav">
-        <a className="brand" href="#top" aria-label="ProofPath home"><span className="brand-mark"><Fingerprint size={21} /></span> proofpath<span className="brand-dot">.</span></a>
-        <div className="nav-right">
+    <main className="shell">
+      <header className="app-header">
+        <a className="brand" href="#top" aria-label="GrantProof home" onClick={(event) => { event.preventDefault(); setWorkflow('opportunities'); }}><span className="brand-mark"><Fingerprint size={21} /></span> GrantProof<span className="brand-dot">.</span></a>
+        <nav className="workflow-nav" aria-label="Primary workflows">
+          <button type="button" aria-current={workflow === 'opportunities' ? 'page' : undefined} className={workflow === 'opportunities' ? 'is-active' : ''} onClick={() => setWorkflow('opportunities')}><FileText size={15} />Opportunities</button>
+          <button type="button" aria-current={workflow === 'audit' ? 'page' : undefined} className={workflow === 'audit' ? 'is-active' : ''} onClick={() => setWorkflow('audit')}><ScanSearch size={15} />Audit New</button>
+          <button type="button" aria-current={workflow === 'applications' ? 'page' : undefined} className={workflow === 'applications' ? 'is-active' : ''} onClick={() => setWorkflow('applications')}><ClipboardCheck size={15} />Application Tracker</button>
+          <button type="button" aria-current={workflow === 'profile' ? 'page' : undefined} className={workflow === 'profile' ? 'is-active' : ''} onClick={() => setWorkflow('profile')}><ShieldCheck size={15} />Profile &amp; Documents</button>
+        </nav>
+        <div className="nav-right" aria-live="polite">
           <span className="nav-label">
             <span className={`live-dot ${config?.gemini_configured ? '' : 'offline-dot'}`} />
-            {config === null ? 'API CONNECTION · FAILED' : config.gemini_configured ? `GEMINI CONFIGURED · ${config.model_name}` : 'GEMINI · NOT CONFIGURED'}
+            {configError ? 'API UNAVAILABLE' : config === null ? 'API CONNECTION · CHECKING' : config.gemini_configured ? 'AUDIT READY' : 'AUDIT NOT CONFIGURED'}
           </span>
-          <button className={`shinchan-toggle ${shinchanMode ? 'is-on' : ''}`} type="button" role="switch" aria-checked={shinchanMode}
-            onClick={() => setShinchanMode((current) => !current)} title="Changes presentation copy and accent styling only; audit results remain unchanged.">
-            <span className="shinchan-switch-track" aria-hidden="true"><span /></span>
-            <span>⚡ Shinchan Mode</span>
-            <small>{shinchanMode ? 'ON' : 'OFF'}</small>
-          </button>
         </div>
-      </nav>
+      </header>
 
+      {configError && <div className="error-panel app-config-error" role="alert"><AlertCircle size={18} /><div><strong>Could not load service configuration</strong><p>{configError} Confirm that the API is running, then refresh this page.</p></div></div>}
+      {config && !config.gemini_configured && <div className="setup-panel app-config-warning" role="status"><strong>Audits are not configured yet.</strong><p>The account and opportunity workflows remain available. Add the required AI key to the backend configuration to run an audit.</p></div>}
+
+      {workflow !== 'audit' ? <GrantlyWorkspace workflow={workflow} onWorkflowChange={setWorkflow} handoff={auditHandoff} /> : <>
       {view !== 'report' && <section className="hero" id="top">
-        <div className="eyebrow"><span className="eyebrow-line" /> DIGITAL DARK SPOT / SCHOLARSHIP AUDIT</div>
+        <div className="eyebrow"><span className="eyebrow-line" /> AUDIT NEW / SOURCE-BASED SCHOLARSHIP REVIEW</div>
         <h1>Know what the<br /><span>documents actually say.</span></h1>
         <p className="hero-copy">Compare up to three selected sources against an editable scholarship checklist. Every accepted claim is tied to the exact source and page that supports it.</p>
       </section>}
@@ -941,7 +989,7 @@ export default function App() {
         <div className={`dropzone ${files.length ? 'has-file' : ''}`} onDragOver={(event) => event.preventDefault()} onDrop={onDrop}>
           <input ref={inputRef} type="file" accept="application/pdf,.pdf" multiple hidden onChange={onFileInput} />
           <div className="upload-icon"><UploadCloud size={24} /></div>
-          <h3>{shinchanMode ? 'Drop the docs here—let’s catch every sneaky detail!' : 'Drop scholarship PDFs here'}</h3>
+          <h3>Drop scholarship PDFs here</h3>
           <p>Text-based PDF · Maximum 10 MB and 30 pages per PDF</p>
           <button className="secondary-button" onClick={() => inputRef.current?.click()} type="button" disabled={sourceCount >= MAX_SOURCES}>Choose PDF files</button>
         </div>
@@ -995,32 +1043,31 @@ export default function App() {
         <div className="action-row audit-action-row">
           <div className="privacy-note"><ShieldCheck size={15} /> Source text is sent to Gemini for claim extraction.</div>
           <button className="primary-button" disabled={busy || !config?.gemini_configured || !scholarshipName.trim() || sourceCount === 0 || enabledKeys.length === 0} onClick={audit}>
-            {busy ? <><LoaderCircle className="spin" size={17} /> {shinchanMode ? 'On the case… auditing sources' : 'Auditing selected sources'}</> : <>{shinchanMode ? (result ? 'Run the audit again!' : 'Launch the scholarship audit!') : (result ? 'Rerun scholarship audit' : 'Start scholarship audit')} <ArrowRight size={17} /></>}
+            {busy ? <><LoaderCircle className="spin" size={17} /> Auditing selected sources</> : <>{result ? 'Rerun scholarship audit' : 'Start scholarship audit'} <ArrowRight size={17} /></>}
           </button>
         </div>
 
-        {configError && <div className="error-panel"><AlertCircle size={18} /><div><strong>Could not load API configuration</strong><p>{configError} Confirm that FastAPI is running on port 8000, then refresh this page. In local development, Vite forwards <code>/api</code> requests to the backend.</p></div></div>}
-        {config && !config.gemini_configured && <div className="setup-panel"><strong>Gemini is not configured on the backend yet.</strong><p>Add <code>GEMINI_API_KEY</code> to <code>backend/.env</code>, install backend requirements, and restart FastAPI. Never put the key in a Vite environment variable.</p></div>}
         {error && <div className="error-panel"><AlertCircle size={18} /><div><strong>Audit could not be completed</strong><p>{error}</p></div></div>}
       </section>}
 
       {view === 'analyzing' && <section className="workspace analyzing-state" aria-live="polite">
         <div className="analyzing-icon"><LoaderCircle className="spin" size={30} /></div>
-        <span className="step-label">{shinchanMode ? 'DINO-LEVEL SCAN IN PROGRESS' : 'ANALYSIS IN PROGRESS'}</span>
-        <h2>{shinchanMode ? 'Dino-level document scan in progress!' : 'Reviewing your selected sources'}</h2>
-        <p>{shinchanMode ? 'We’re chasing every claim back to its source page and checking the exact passage. No guesswork gets a free pass.' : 'ProofPath is extracting claims, checking source and page references, and matching supporting quotations. This may take a little while.'}</p>
+        <span className="step-label">ANALYSIS IN PROGRESS</span>
+        <h2>Reviewing your selected sources</h2>
+        <p>GrantProof is extracting claims, checking source and page references, and matching supporting quotations. This may take a little while.</p>
         <div className="analysis-steps"><span><CheckCircle2 size={15} /> Source selection received</span><span><LoaderCircle className="spin" size={15} /> Claim extraction and evidence checks</span><span><ClipboardCheck size={15} /> Requirement report preparation</span></div>
       </section>}
 
       {view === 'report' && result && metrics && <section className="report-layout" aria-live="polite">
         <div className="report-header">
           <div>
-            <span className="step-label">{shinchanMode ? '04 / DINO-LEVEL AUDIT REPORT' : '04 / AUDIT REPORT'}</span>
+            <span className="step-label">04 / AUDIT REPORT</span>
             <h1>{result.scholarship_name}</h1>
             <p>{[result.target_application_cycle, result.applicant_category].filter(Boolean).join(' · ') || 'Application cycle and applicant category not specified'}</p>
           </div>
           <div className="report-header-actions">
             <button className="secondary-button" type="button" onClick={() => setView('setup')}><ArrowLeft size={15} /> Edit inputs</button>
+            {auditHandoff?.projectId === activeProject?.id && <button className="secondary-button" type="button" onClick={() => setWorkflow('opportunities')}>View opportunity</button>}
             <button className="secondary-button" type="button" onClick={startNewProject}><Plus size={15} /> New project</button>
             <button className="primary-button" type="button" onClick={audit} disabled={busy}><LoaderCircle className={busy ? 'spin' : ''} size={15} /> Rerun audit</button>
           </div>
@@ -1030,14 +1077,14 @@ export default function App() {
 
         {metrics.incompleteSources.length > 0 || result.rejected_claims.length > 0 ? (
           <div className="review-warning">
-            <div className="warning-title"><AlertTriangle size={17} /><strong>{shinchanMode ? 'Heads-up! The docs need a closer look' : 'Review warnings'}</strong></div>
+            <div className="warning-title"><AlertTriangle size={17} /><strong>Review warnings</strong></div>
             {metrics.incompleteSources.map((source) => (
               <p key={source.source_id}><strong>{source.source_name}:</strong> {source.processing_status !== 'ready' ? (source.error_message || 'The source could not be analyzed.') : `${source.pages_without_text} of ${source.pages_reviewed} page(s) did not yield selectable text. Findings are limited to extracted text.`}</p>
             ))}
             {result.rejected_claims.length > 0 && <p><strong>{result.rejected_claims.length} candidate claim(s) excluded.</strong> Their source, page or quotation did not pass evidence validation. See the rejected-claim details below.</p>}
           </div>
         ) : (
-          <div className="review-success"><CheckCircle2 size={16} /><span>{shinchanMode ? 'Dino-level scan complete! The selected docs were analyzed. That is not proof the sources are official or the requirements are complete.' : 'All selected sources were successfully analyzed. This does not establish that the sources are authoritative or that the requirements are complete.'}</span></div>
+          <div className="review-success"><CheckCircle2 size={16} /><span>All selected sources were successfully analyzed. This does not establish that the sources are authoritative or that the requirements are complete.</span></div>
         )}
 
         <div className="report-overview">
@@ -1050,7 +1097,7 @@ export default function App() {
         <section className="executive-summary" aria-label="Audit summary">
           <div>
             <span className="step-label">DECISION SNAPSHOT</span>
-            <h2>{shinchanMode ? 'Sneaky gaps to check next' : 'What needs attention'}</h2>
+            <h2>What needs attention</h2>
             <p>
               {metrics.requirementsWithEvidence} of {result.enabled_requirement_keys.length} requirements have at least some supporting evidence;
               {' '}{metrics.requirementsNeedingVerification} still need verification. This review covers only the selected material and does not certify eligibility or completeness.
@@ -1064,12 +1111,12 @@ export default function App() {
 
         <section className="verification-section priority-actions-section" aria-labelledby="verification-title">
           <div className="section-title-row">
-            <div><span className="step-label">NEXT ACTIONS</span><h2 id="verification-title">{shinchanMode ? 'Your fearless to-do list' : 'Verification checklist'}</h2><p>Repeated checks are grouped together. Every generated task remains represented below.</p></div>
+            <div><span className="step-label">NEXT ACTIONS</span><h2 id="verification-title">Verification checklist</h2><p>Repeated checks are grouped together. Every generated task remains represented below.</p></div>
             <span className="muted-label">{verificationItems.length} checks · {groupedVerificationItems.length} groups</span>
           </div>
           {visibleVerificationGroups.length > 0 ? <div className="verification-list">
             {visibleVerificationGroups.map((group) => <VerificationTaskCard key={group.key} group={group} onDraft={generateInquiryDraft} draftingKey={draftingKey} />)}
-          </div> : <div className="verification-empty"><CheckCircle2 size={17} /><div><strong>{shinchanMode ? 'No open action cards—nice detective work!' : 'No unresolved review items were produced.'}</strong><p>{shinchanMode ? 'Still, this is not a completeness certificate. Check important requirements against official guidance before applying.' : 'This does not certify scholarship completeness, applicant eligibility or source authority. Verify material requirements against official guidance before applying.'}</p></div></div>}
+          </div> : <div className="verification-empty"><CheckCircle2 size={17} /><div><strong>No unresolved review items were produced.</strong><p>This does not certify scholarship completeness, applicant eligibility or source authority. Verify material requirements against official guidance before applying.</p></div></div>}
           {remainingVerificationGroups.length > 0 && (
             <details className="more-actions-disclosure">
               <summary>Show {remainingVerificationGroups.length} more action group(s) ({remainingVerificationGroups.reduce((total, group) => total + group.tasks.length, 0)} checks)</summary>
@@ -1120,7 +1167,7 @@ export default function App() {
             <ChevronDown size={18} aria-hidden="true" />
           </summary>
           <div className="report-disclosure-content">
-            <VersionComparisonMatrix report={result} shinchanMode={shinchanMode} />
+            <VersionComparisonMatrix report={result} />
           </div>
         </details>
 
@@ -1227,7 +1274,7 @@ export default function App() {
                           </button>}
                         </div>)}
                       </div>}
-                      {item.claims.length > 0 ? <div className="claims-stack">{item.claims.map((claim) => <EvidenceCard key={claim.claim_id} claim={claim} />)}</div> : <div className="no-evidence-note"><AlertCircle size={16} /><span>{shinchanMode ? 'No validated evidence identified for this requirement. The clue is missing from the reviewed material—not proof that the rule does not exist.' : 'No validated evidence identified for this requirement in the reviewed material. This is not proof that the rule does not exist.'}</span></div>}
+                      {item.claims.length > 0 ? <div className="claims-stack">{item.claims.map((claim) => <EvidenceCard key={claim.claim_id} claim={claim} />)}</div> : <div className="no-evidence-note"><AlertCircle size={16} /><span>No validated evidence identified for this requirement in the reviewed material. This is not proof that the rule does not exist.</span></div>}
                     </div>
                   </details>;
                 })}
@@ -1257,7 +1304,8 @@ export default function App() {
         </div>}
       </section>}
 
-      <footer><span>PROOFPATH / MULTI-SOURCE SCHOLARSHIP AUDIT</span><span>Evidence before assurance.</span></footer>
+      </>}
+      <footer><span>GRANTPROOF · SCHOLARSHIP RESEARCH AND APPLICATION SUPPORT</span><span>Evidence before assurance.</span></footer>
     </main>
   );
 }
