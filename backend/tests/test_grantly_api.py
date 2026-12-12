@@ -14,7 +14,9 @@ from sqlalchemy import select
 
 from app import database
 from app.database import (
+    AnalysisRun,
     CompiledScholarshipFact,
+    ProjectSource,
     RequirementOverrideAudit,
     ResearchProject,
     ScholarshipRecord,
@@ -569,6 +571,193 @@ class GrantlyApiTests(unittest.TestCase):
         self.assertEqual(audit.actor_type, "project_token")
         self.assertEqual(audit.actor_user_id, None)
         self.assertEqual(audit.actor_token_hash, hashlib.sha256(token.encode("utf-8")).hexdigest())
+
+    def test_project_scholarship_reports_outdated_and_cross_source_conflicts(self):
+        project_id = str(uuid4())
+        run_id = str(uuid4())
+        token = secrets.token_urlsafe(32)
+        source_ids = [str(uuid4()), str(uuid4())]
+        with database.get_session_factory()() as db:
+            project = ResearchProject(
+                id=project_id,
+                access_token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                owner_user_id=self.user_id,
+                scholarship_name="Owned opportunity",
+                input_version=2,
+                latest_completed_run_id=run_id,
+            )
+            run = AnalysisRun(
+                id=run_id,
+                project_id=project_id,
+                status="completed",
+                input_version=1,
+                input_snapshot={},
+                model_name="test-model",
+                prompt_version="test-prompt",
+                report_json={},
+            )
+            db.add(project)
+            db.flush()
+            db.add(run)
+            for index, source_id in enumerate(source_ids):
+                db.add(ProjectSource(
+                    id=source_id,
+                    project_id=project_id,
+                    source_type="pdf",
+                    source_name=f"notice-{index}.pdf",
+                    source_url=f"https://example.test/notice-{index}",
+                    source_hash=f"{index:064x}",
+                    pages_reviewed=1,
+                    pages_with_text=1,
+                    pages_without_text=0,
+                    review_completeness="complete",
+                    processing_status="ready",
+                    page_texts=[],
+                ))
+            db.flush()
+            scholarship = db.get(ScholarshipRecord, self.scholarship_id)
+            scholarship.project_id = project_id
+            requirement = db.scalar(
+                select(ScholarshipRequirementRecord).where(
+                    ScholarshipRequirementRecord.scholarship_id == scholarship.id
+                )
+            )
+            requirement.project_id = project_id
+            requirement.source_id = source_ids[0]
+            for index, source_id in enumerate(source_ids):
+                db.add(CompiledScholarshipFact(
+                    id=str(uuid4()),
+                    scholarship_id=scholarship.id,
+                    project_id=project_id,
+                    source_id=source_id,
+                    claim_id=f"amount-{index}",
+                    fingerprint=f"{index + 1:064x}",
+                    fact_type="award_amount",
+                    value=str(50000 + index * 10000),
+                    currency="INR",
+                    payment_period="annual",
+                    source_url=f"https://example.test/notice-{index}",
+                    source_name=f"notice-{index}.pdf",
+                    quotation=f"The annual award is ₹{50000 + index * 10000}.",
+                    page_number=1,
+                    validation_status="exact_match",
+                    original_claim_text="The annual award is stated.",
+                    application_cycle="2026-27",
+                    applicant_category=None,
+                    compiler_version="3",
+                ))
+            db.commit()
+        response = self.client.get(
+            f"/api/projects/{project_id}/scholarship",
+            headers={"X-Project-Token": token},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertTrue(payload["is_outdated"])
+        self.assertIsNone(payload["amount"])
+        self.assertTrue(any("Conflicting award amount" in warning for warning in payload["warnings"]))
+        self.assertEqual(payload["requirements"][0]["sourceEvidence"]["quotation"], "Applicants need a score of at least 7.5.")
+        self.assertFalse(payload["requirements"][0]["isUserOverridden"])
+        owner_session_response = self.client.get(f"/api/projects/{project_id}/scholarship")
+        self.assertEqual(owner_session_response.status_code, 200, owner_session_response.text)
+
+    def test_project_scholarship_without_completed_analysis_is_not_available(self):
+        project_id = str(uuid4())
+        token = secrets.token_urlsafe(32)
+        with database.get_session_factory()() as db:
+            db.add(ResearchProject(
+                id=project_id,
+                access_token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                owner_user_id=self.user_id,
+                scholarship_name="Not analyzed yet",
+                input_version=1,
+            ))
+            db.commit()
+        response = self.client.get(
+            f"/api/projects/{project_id}/scholarship",
+            headers={"X-Project-Token": token},
+        )
+        self.assertEqual(response.status_code, 404)
+
+    def test_user_scholarship_list_contains_only_owned_completed_projects_and_demo_seeds(self):
+        own_project_id = str(uuid4())
+        own_run_id = str(uuid4())
+        other_project_id = str(uuid4())
+        other_run_id = str(uuid4())
+        other_scholarship_id = str(uuid4())
+        with database.get_session_factory()() as db:
+            other_user_id = str(uuid4())
+            db.add(UserAccount(
+                id=other_user_id,
+                email="other-project-owner@example.test",
+                normalized_email="other-project-owner@example.test",
+                password_hash="test-hash",
+            ))
+            db.flush()
+            for project_id, run_id, owner_id, name in [
+                (own_project_id, own_run_id, self.user_id, "A's compiled record"),
+                (other_project_id, other_run_id, other_user_id, "B's private record"),
+            ]:
+                db.add(ResearchProject(
+                    id=project_id,
+                    access_token_hash=hashlib.sha256(project_id.encode("utf-8")).hexdigest(),
+                    owner_user_id=owner_id,
+                    scholarship_name=name,
+                    input_version=1,
+                    latest_completed_run_id=run_id,
+                ))
+            db.flush()
+            for project_id, run_id, _owner_id, _name in [
+                (own_project_id, own_run_id, self.user_id, "A's compiled record"),
+                (other_project_id, other_run_id, other_user_id, "B's private record"),
+            ]:
+                db.add(AnalysisRun(
+                    id=run_id,
+                    project_id=project_id,
+                    status="completed",
+                    input_version=1,
+                    input_snapshot={},
+                    model_name="test-model",
+                    prompt_version="test-prompt",
+                    report_json={},
+                ))
+            db.add(ScholarshipRecord(
+                id=str(uuid4()),
+                owner_user_id=self.user_id,
+                project_id=own_project_id,
+                title="A's compiled record",
+                category="other",
+                description="Owned",
+                provenance="proofpath_compiled",
+                is_demo=False,
+            ))
+            db.add(ScholarshipRecord(
+                id=other_scholarship_id,
+                owner_user_id=other_user_id,
+                project_id=other_project_id,
+                title="B's private record",
+                category="other",
+                description="Private",
+                provenance="proofpath_compiled",
+                is_demo=False,
+            ))
+            db.commit()
+
+        response = self.client.get("/api/scholarships")
+        self.assertEqual(response.status_code, 200, response.text)
+        items = response.json()["scholarships"]
+        titles = {item["title"] for item in items}
+        self.assertIn("A's compiled record", titles)
+        self.assertNotIn("B's private record", titles)
+        self.assertNotIn("Owned opportunity", titles)
+        self.assertTrue(all(item["is_demo"] for item in items if item["provenance"] == "fictional_demo"))
+
+    def test_user_scholarship_list_empty_private_state_still_labels_demos(self):
+        response = self.client.get("/api/scholarships")
+        self.assertEqual(response.status_code, 200, response.text)
+        items = response.json()["scholarships"]
+        self.assertTrue(items)
+        self.assertTrue(all(item["is_demo"] for item in items))
 
     def test_review_only_requirement_is_unscored_and_cannot_outrank_unverified_listing(self):
         empty_scholarship_id = str(uuid4())

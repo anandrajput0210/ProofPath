@@ -37,6 +37,8 @@ The application applies versioned SQLite or PostgreSQL migrations at startup, in
 
 The frontend presents four primary workflows: Opportunities, Audit New, Application Tracker, and Profile & Documents. Audit reports remain available in the existing project history. A completed audit exposes its persisted scholarship ID; signing in from the opportunity handoff links an anonymous project to the authenticated account through the project capability token and CSRF-protected session.
 
+`GET /api/scholarships` returns only fictional demo seeds and compiled scholarships from the signed-in user's owned projects with a completed run. `GET /api/projects/{project_id}/scholarship` returns the compiled evidence, conflict warnings, and whether the latest run is outdated; it accepts either the project token or the owning user's session.
+
 ## Tests and build
 
 Run all local checks with:
