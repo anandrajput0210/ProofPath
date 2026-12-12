@@ -6,4 +6,4 @@ export type AppWorkflow =
   | 'documents'
   | 'profile';
 
-export type GrantProofWorkflow = Exclude<AppWorkflow, 'audit'>;
+export type ProofPathWorkflow = Exclude<AppWorkflow, 'audit'>;

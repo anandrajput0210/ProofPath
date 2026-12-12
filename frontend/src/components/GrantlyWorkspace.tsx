@@ -8,7 +8,7 @@ import DocumentCenter from '../features/documents/DocumentCenter';
 import type { WorkspaceDocument } from '../features/documents/DocumentCenter';
 import ProfileForm from '../features/profile/ProfileForm';
 import TodayView from '../features/today/TodayView';
-import type { AppWorkflow, GrantProofWorkflow } from '../types/workflow';
+import type { AppWorkflow, ProofPathWorkflow } from '../types/workflow';
 import type {
   Application,
   Scholarship,
@@ -166,7 +166,7 @@ export default function GrantlyWorkspace({
   onWorkflowChange,
   handoff,
 }: {
-  workflow: GrantProofWorkflow;
+  workflow: ProofPathWorkflow;
   onWorkflowChange: (workflow: AppWorkflow) => void;
   handoff: AuditHandoff | null;
 }) {
@@ -270,7 +270,7 @@ export default function GrantlyWorkspace({
       .catch((requestError: unknown) => {
         if (!active) return;
         if (!(requestError instanceof ApiError) || requestError.status !== 401) {
-          setError(requestError instanceof Error ? requestError.message : 'Could not connect to the GrantProof API.');
+          setError(requestError instanceof Error ? requestError.message : 'Could not connect to the ProofPath API.');
         }
         setLoading(false);
       });
@@ -679,14 +679,14 @@ export default function GrantlyWorkspace({
       {notice && <div className="grantly-notice" role="status"><CheckCircle2 size={16} />{notice}<button className="text-button" type="button" onClick={() => setNotice('')}>Dismiss</button></div>}
 
       {!user && !loading && <div className="grantly-auth-card">
-        <div className="grantly-auth-copy"><ShieldCheck size={20} /><div><h2>{authMode === 'login' ? 'Sign in to GrantProof' : 'Create your private account'}</h2><p>Your profile, saved opportunities, and application checklist are stored securely with your account.</p></div></div>
+        <div className="grantly-auth-copy"><ShieldCheck size={20} /><div><h2>{authMode === 'login' ? 'Sign in to ProofPath' : 'Create your private account'}</h2><p>Your profile, saved opportunities, and application checklist are stored securely with your account.</p></div></div>
         <form className="grantly-form" onSubmit={submitAuth}>
           <label className="field-label">Email address<input type="email" autoComplete="email" required maxLength={320} value={email} onChange={(event) => setEmail(event.target.value)} /></label>
           <label className="field-label">Password<input type="password" autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} required minLength={12} maxLength={128} value={password} onChange={(event) => setPassword(event.target.value)} /><small>Use at least 12 characters.</small></label>
           <button className="primary-button" type="submit" disabled={busy}>{busy ? 'Please wait…' : authMode === 'login' ? 'Sign in' : 'Create account'}</button>
         </form>
         <button className="text-button grantly-auth-switch" type="button" onClick={() => { setAuthMode(authMode === 'login' ? 'register' : 'login'); setError(''); }}>
-          {authMode === 'login' ? 'New to GrantProof? Create an account' : 'Already registered? Sign in'}
+          {authMode === 'login' ? 'New to ProofPath? Create an account' : 'Already registered? Sign in'}
         </button>
         <p className="grantly-privacy-note">Sessions use HttpOnly cookies and CSRF protection. Passwords are stored as Argon2id hashes.</p>
       </div>}
@@ -710,7 +710,7 @@ export default function GrantlyWorkspace({
           }
         }}>Add opportunity</button></div>}
 
-        {loading ? <div className="grantly-empty"><RefreshCw className="spin" size={18} /> Loading your GrantProof workspace…</div> : <>
+        {loading ? <div className="grantly-empty"><RefreshCw className="spin" size={18} /> Loading your ProofPath workspace…</div> : <>
           {workflow === 'today' && <TodayView
             recommendations={recommendations}
             applications={applications}
