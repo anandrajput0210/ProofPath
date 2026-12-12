@@ -1,8 +1,8 @@
-# GrantProof Unified UX Blueprint
+# ProofPath Unified UX Blueprint
 
 ## Product shell
 
-GrantProof uses one application shell with four primary workflows:
+ProofPath uses one application shell with four primary workflows:
 
 1. **Opportunities** — curated listings, clearly fictional examples, and scholarships compiled from the user's audits.
 2. **Audit New** — the existing multi-source audit setup, analysis state, persisted report, source history, evidence map, and inquiry tools.

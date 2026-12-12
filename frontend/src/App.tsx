@@ -502,7 +502,7 @@ export default function App() {
       .catch((err: unknown) => {
         if (!active) return;
         setConfig(null);
-        setConfigError(err instanceof Error ? err.message : 'Could not connect to the GrantProof API.');
+        setConfigError(err instanceof Error ? err.message : 'Could not connect to the ProofPath API.');
       });
     return () => { active = false; };
   }, []);
@@ -893,7 +893,7 @@ export default function App() {
       }
       setView('report');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unexpected error while contacting the GrantProof API.');
+      setError(err instanceof Error ? err.message : 'Unexpected error while contacting the ProofPath API.');
       setView(result ? 'report' : 'setup');
       if (reference) {
         try { await refreshHistory(reference); } catch { /* Keep the analysis error visible. */ }
@@ -1072,7 +1072,7 @@ export default function App() {
         <div className="analyzing-icon"><LoaderCircle className="spin" size={30} /></div>
         <span className="step-label">ANALYSIS IN PROGRESS</span>
         <h2>Reviewing your selected sources</h2>
-        <p>GrantProof is extracting claims, checking source and page references, and matching supporting quotations. This may take a little while.</p>
+        <p>ProofPath is extracting claims, checking source and page references, and matching supporting quotations. This may take a little while.</p>
         <div className="analysis-steps"><span><CheckCircle2 size={15} /> Source selection received</span><span><LoaderCircle className="spin" size={15} /> Claim extraction and evidence checks</span><span><ClipboardCheck size={15} /> Requirement report preparation</span></div>
       </section>}
 

@@ -80,7 +80,7 @@ export default function AppShell({
       <aside className={`app-sidebar ${menuOpen ? 'is-open' : ''}`} ref={sidebarRef} aria-label="Workspace navigation">
         <a className="brand" href="#top" onClick={(event) => { event.preventDefault(); navigate('today'); }}>
           <span className="brand-mark"><Fingerprint size={21} /></span>
-          GrantProof<span className="brand-dot">.</span>
+          ProofPath<span className="brand-dot">.</span>
         </a>
         <div className="sidebar-section-label">WORKSPACE</div>
         <nav id="workspace-navigation" className="app-navigation" aria-label="Primary workflows">
@@ -124,7 +124,7 @@ export default function AppShell({
         </header>
         <main className="shell app-content" id="main-content" tabIndex={-1}>
           {children}
-          <footer className="app-footer"><span>GRANTPROOF · SCHOLARSHIP RESEARCH AND APPLICATION SUPPORT</span><span>Evidence before assurance.</span></footer>
+          <footer className="app-footer"><span>PROOFPATH · SCHOLARSHIP RESEARCH AND APPLICATION SUPPORT</span><span>Evidence before assurance.</span></footer>
         </main>
       </div>
     </div>

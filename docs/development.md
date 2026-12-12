@@ -1,4 +1,4 @@
-# GrantProof Development
+# ProofPath Development
 
 ## Requirements
 

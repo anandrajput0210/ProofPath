@@ -1,8 +1,8 @@
-# GrantProof — Scholarship Research and Application Support
+# ProofPath — Scholarship Research and Application Support
 
-GrantProof brings opportunity discovery, source-based scholarship audits, application tracking, and profile/document records into one student workflow. Applicants can compare curated examples with source-linked opportunities compiled from an audit, inspect evidence, and manage application next steps.
+ProofPath brings opportunity discovery, source-based scholarship audits, application tracking, and profile/document records into one student workflow. Applicants can compare curated examples with source-linked opportunities compiled from an audit, inspect evidence, and manage application next steps.
 
-GrantProof is an information and organization assistant. It does not certify eligibility, establish that a source is authoritative, or guarantee that an application is complete.
+ProofPath is an information and organization assistant. It does not certify eligibility, establish that a source is authoritative, or guarantee that an application is complete.
 
 ## Four workflows
 
@@ -27,7 +27,7 @@ GrantProof is an information and organization assistant. It does not certify eli
 ## Project layout
 
 ```text
-GrantProof/
+ProofPath/
 ├── backend/
 │   ├── app/                 # API, extraction, analysis, persistence
 │   ├── migrations/          # Database schema migrations
@@ -110,5 +110,5 @@ The current analysis worker uses FastAPI in-process background tasks and is inte
 - [Security and evidence rules](docs/security-and-evidence.md)
 - [Scholarship source registry](docs/source-registry.md)
 - [Validation scenarios](docs/validation-scenarios.md)
-- [Unified UX blueprint](docs/GRANTPROOF_UNIFIED_UX_BLUEPRINT.md)
+- [Unified UX blueprint](docs/PROOFPATH_UNIFIED_UX_BLUEPRINT.md)
 - [Synthetic sample data](sample-data/README.md)
