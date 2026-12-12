@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import hashlib
+import secrets
 import tempfile
 import unittest
 from datetime import date, timedelta
@@ -11,7 +13,14 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app import database
-from app.database import CompiledScholarshipFact, ResearchProject, ScholarshipRecord, ScholarshipRequirementRecord, UserAccount
+from app.database import (
+    CompiledScholarshipFact,
+    RequirementOverrideAudit,
+    ResearchProject,
+    ScholarshipRecord,
+    ScholarshipRequirementRecord,
+    UserAccount,
+)
 from app.main import app
 
 
@@ -428,7 +437,138 @@ class GrantlyApiTests(unittest.TestCase):
             stored = db.get(ScholarshipRequirementRecord, requirement_id)
         self.assertEqual(stored.expected_value, 7.5)
         self.assertEqual(stored.reviewer_override, {"expected_value": 9})
+        self.assertTrue(stored.is_user_overridden)
         self.assertEqual(stored.review_reason, "Confirmed against the current official source.")
+        with database.get_session_factory()() as db:
+            audit = db.scalar(
+                select(RequirementOverrideAudit).where(
+                    RequirementOverrideAudit.requirement_id == requirement_id
+                )
+            )
+        self.assertEqual(audit.actor_user_id, self.user_id)
+        self.assertEqual(audit.actor_type, "user")
+        self.assertEqual(audit.old_value["value"], 7.5)
+        self.assertEqual(audit.new_value["value"], 9)
+
+        reset = self.client.patch(
+            review_url,
+            headers=self.headers,
+            json={"reset_to_source_value": True, "reason": "Reset after checking the original notice."},
+        )
+        self.assertEqual(reset.status_code, 200, reset.text)
+        self.assertEqual(reset.json()["requirement"]["expectedValue"], 7.5)
+        self.assertFalse(reset.json()["requirement"]["isUserOverridden"])
+        with database.get_session_factory()() as db:
+            stored = db.get(ScholarshipRequirementRecord, requirement_id)
+            audits = db.scalars(
+                select(RequirementOverrideAudit).where(
+                    RequirementOverrideAudit.requirement_id == requirement_id
+                )
+            ).all()
+        self.assertEqual(stored.reviewer_override, None)
+        self.assertEqual(stored.expected_value, 7.5)
+        self.assertEqual(len(audits), 2)
+
+    def test_requirement_review_rejects_invalid_operator_and_value(self):
+        requirement_id = self.client.get(
+            f"/api/grantly/scholarships/{self.scholarship_id}"
+        ).json()["requirements"][0]["id"]
+        url = f"/api/grantly/scholarships/{self.scholarship_id}/requirements/{requirement_id}/review"
+        csrf_denied = self.client.patch(
+            url,
+            json={"expected_value": 8, "reason": "Missing CSRF test."},
+        )
+        invalid_operator = self.client.patch(
+            url,
+            headers=self.headers,
+            json={"operator": "contains", "reason": "Invalid operator test."},
+        )
+        invalid_value = self.client.patch(
+            url,
+            headers=self.headers,
+            json={"value": 11, "reason": "Value exceeds the declared scale."},
+        )
+        self.assertEqual(csrf_denied.status_code, 403)
+        self.assertEqual(invalid_operator.status_code, 422)
+        self.assertEqual(invalid_value.status_code, 422)
+
+    def test_disabling_requirement_excludes_it_from_eligibility(self):
+        requirement_id = self.client.get(
+            f"/api/grantly/scholarships/{self.scholarship_id}"
+        ).json()["requirements"][0]["id"]
+        url = f"/api/grantly/scholarships/{self.scholarship_id}/requirements/{requirement_id}/review"
+        response = self.client.patch(
+            url,
+            headers=self.headers,
+            json={"is_disabled": True, "reason": "This condition was withdrawn by the source."},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["requirement"]["isDisabled"])
+        assessment = self.client.get(
+            f"/api/grantly/scholarships/{self.scholarship_id}/eligibility"
+        )
+        self.assertEqual(assessment.status_code, 200, assessment.text)
+        self.assertEqual(assessment.json()["results"], [])
+        self.assertEqual(assessment.json()["decisionStatus"], "insufficient_information")
+
+    def test_another_user_cannot_override_a_requirement(self):
+        requirement_id = self.client.get(
+            f"/api/grantly/scholarships/{self.scholarship_id}"
+        ).json()["requirements"][0]["id"]
+        other_client = TestClient(app)
+        try:
+            registered = other_client.post(
+                "/api/auth/register",
+                json={"email": "other-reviewer@example.test", "password": "another correct horse"},
+            )
+            self.assertEqual(registered.status_code, 201, registered.text)
+            denied = other_client.patch(
+                f"/api/grantly/scholarships/{self.scholarship_id}/requirements/{requirement_id}/review",
+                headers={"X-CSRF-Token": registered.json()["csrf_token"]},
+                json={"expected_value": 8, "reason": "Attempt by another user."},
+            )
+            self.assertIn(denied.status_code, {403, 404})
+        finally:
+            other_client.close()
+
+    def test_project_token_can_review_through_project_scoped_alias(self):
+        project_id = str(uuid4())
+        token = secrets.token_urlsafe(32)
+        with database.get_session_factory()() as db:
+            project = ResearchProject(
+                id=project_id,
+                access_token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+                owner_user_id=self.user_id,
+                scholarship_name="Owned opportunity",
+                input_version=1,
+            )
+            scholarship = db.get(ScholarshipRecord, self.scholarship_id)
+            requirement = db.scalar(
+                select(ScholarshipRequirementRecord).where(
+                    ScholarshipRequirementRecord.scholarship_id == self.scholarship_id
+                )
+            )
+            scholarship.project_id = project_id
+            requirement.project_id = project_id
+            db.add(project)
+            db.commit()
+        self.client.cookies.clear()
+        response = self.client.patch(
+            f"/api/projects/{project_id}/requirements/{requirement.id}",
+            headers={"X-Project-Token": token},
+            json={"value": 8, "reason": "Verified with project capability token."},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["requirement"]["expectedValue"], 8)
+        with database.get_session_factory()() as db:
+            audit = db.scalar(
+                select(RequirementOverrideAudit).where(
+                    RequirementOverrideAudit.requirement_id == requirement.id
+                )
+            )
+        self.assertEqual(audit.actor_type, "project_token")
+        self.assertEqual(audit.actor_user_id, None)
+        self.assertEqual(audit.actor_token_hash, hashlib.sha256(token.encode("utf-8")).hexdigest())
 
     def test_review_only_requirement_is_unscored_and_cannot_outrank_unverified_listing(self):
         empty_scholarship_id = str(uuid4())

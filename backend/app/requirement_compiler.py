@@ -177,6 +177,7 @@ class CompiledRequirement(BaseModel):
     parse_method: Literal["deterministic", "gemini"] = "deterministic"
     needs_verification: bool = False
     is_disabled: bool = False
+    is_user_overridden: bool = False
 
 
 class CompiledScholarshipFact(BaseModel):

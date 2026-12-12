@@ -28,11 +28,15 @@ class DatabaseMigrationTests(unittest.TestCase):
         requirement_columns = {column["name"] for column in inspect(self.engine).get_columns("scholarship_requirements")}
         self.assertIn("registry_evidence_id", requirement_columns)
         self.assertIn("parse_method", requirement_columns)
+        self.assertIn("original_machine_operator", requirement_columns)
+        self.assertIn("is_disabled", requirement_columns)
+        self.assertIn("is_user_overridden", requirement_columns)
+        self.assertIn("requirement_override_audits", tables)
         with self.engine.connect() as connection:
             versions = connection.execute(
                 text("SELECT version FROM schema_migrations ORDER BY version")
             ).scalars().all()
-        self.assertEqual(versions, [1, 2, 3, 4, 5])
+        self.assertEqual(versions, [1, 2, 3, 4, 5, 6])
 
     def test_legacy_database_preserves_projects_and_adds_grantly_schema_idempotently(self):
         with self.engine.begin() as connection:
@@ -64,6 +68,10 @@ class DatabaseMigrationTests(unittest.TestCase):
         self.assertIn("scholarship_registry_evidence", tables)
         requirement_columns = {column["name"] for column in inspect(self.engine).get_columns("scholarship_requirements")}
         self.assertIn("parse_method", requirement_columns)
+        self.assertIn("original_machine_operator", requirement_columns)
+        self.assertIn("is_disabled", requirement_columns)
+        self.assertIn("is_user_overridden", requirement_columns)
+        self.assertIn("requirement_override_audits", tables)
         with self.engine.connect() as connection:
             project = connection.execute(
                 text("SELECT scholarship_name, owner_user_id FROM research_projects WHERE id = 'legacy-project'")
@@ -72,7 +80,7 @@ class DatabaseMigrationTests(unittest.TestCase):
                 text("SELECT version FROM schema_migrations ORDER BY version")
             ).scalars().all()
         self.assertEqual(project, ("Existing project", None))
-        self.assertEqual(versions, [1, 2, 3, 4, 5])
+        self.assertEqual(versions, [1, 2, 3, 4, 5, 6])
 
 
 if __name__ == "__main__":

@@ -20,6 +20,11 @@ from starlette.concurrency import run_in_threadpool
 from app.ai_extraction import extract_claims_for_sources_with_gemini
 from app.analysis_engine import REQUIREMENTS, build_multi_source_report
 from app.auth_api import get_current_user, get_optional_current_user
+from app.grantly_api import (
+    RequirementReviewPatch,
+    _apply_requirement_review,
+    _requirement_review_actor,
+)
 from app.database import (
     AnalysisRun,
     CompiledScholarshipFact,
@@ -32,6 +37,7 @@ from app.database import (
     RunVerificationTask,
     ScholarshipRecord,
     ScholarshipRequirementRecord,
+    ScholarshipRecord,
     UnresolvedScholarshipClaim,
     UserAccount,
     get_db,
@@ -394,8 +400,10 @@ def _persist_compilation(
             ScholarshipRequirementRecord.compilation_status.in_({"compiled", "needs_review"}),
         )
     ).all()
+    current_fingerprints = {requirement.fingerprint for requirement in compilation.requirements}
     for prior_requirement in prior_requirements:
-        prior_requirement.compilation_status = "superseded"
+        if prior_requirement.fingerprint not in current_fingerprints:
+            prior_requirement.compilation_status = "superseded"
 
     raw_claims = {claim.claim_id: claim for claim in claims if getattr(claim, "claim_id", None)}
     for requirement in compilation.requirements:
@@ -411,8 +419,9 @@ def _persist_compilation(
             )
         )
         if existing is not None:
-            if existing.compilation_status == "superseded":
+            if not existing.is_user_overridden:
                 existing.compilation_status = compilation_status
+                existing.is_disabled = requirement.is_disabled
             continue
         raw_claim = raw_claims.get(requirement.claim_id)
         db.add(ScholarshipRequirementRecord(
@@ -426,6 +435,7 @@ def _persist_compilation(
             label=requirement.label,
             field=requirement.field,
             operator=requirement.operator,
+            original_machine_operator=requirement.operator,
             expected_value=requirement.expected_value,
             original_claim_text=requirement.original_claim_text,
             required_document_id=requirement.required_document_id,
@@ -447,6 +457,7 @@ def _persist_compilation(
             original_machine_value=raw_claim.value if raw_claim else None,
             compiler_version=requirement.compiler_version,
             parse_method=requirement.parse_method,
+            is_disabled=requirement.is_disabled,
         ))
 
     for fact in compilation.scholarship_facts:
@@ -1028,6 +1039,45 @@ def get_latest_report(
     }
 
 
+@router.patch("/projects/{project_id}/requirements/{requirement_id}")
+def review_project_requirement(
+    project_id: str,
+    requirement_id: str,
+    payload: RequirementReviewPatch,
+    x_project_token: str | None = Header(default=None, alias="X-Project-Token"),
+    user: UserAccount | None = Depends(get_optional_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    project = db.get(ResearchProject, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    requirement = db.scalar(
+        select(ScholarshipRequirementRecord).where(
+            ScholarshipRequirementRecord.id == requirement_id,
+            ScholarshipRequirementRecord.project_id == project.id,
+        )
+    )
+    if requirement is None:
+        raise HTTPException(status_code=404, detail="Source-compiled requirement not found.")
+    scholarship = db.get(ScholarshipRecord, requirement.scholarship_id)
+    if scholarship is None:
+        raise HTTPException(status_code=404, detail="Source-compiled requirement not found.")
+    actor = _requirement_review_actor(
+        db, scholarship, requirement, user, x_project_token, expected_project_id=project.id
+    )
+    if actor is None:
+        raise HTTPException(status_code=404, detail="Source-compiled requirement not found.")
+    return _apply_requirement_review(
+        db,
+        scholarship,
+        requirement,
+        payload,
+        user if actor[0] == "user" else None,
+        actor[0],
+        actor[1],
+    )
+
+
 @router.get("/projects/{project_id}/compiled-requirements")
 def get_compiled_requirements(
     project_id: str,
@@ -1082,16 +1132,20 @@ def get_compiled_requirements(
         ).all()
 
     def serialize_requirement(item: ScholarshipRequirementRecord) -> dict[str, Any]:
+        reviewer_override = item.reviewer_override if isinstance(item.reviewer_override, dict) else {}
         return {
             "id": item.id,
             "fingerprint": item.fingerprint,
             "requirement_key": item.requirement_key,
             "label": item.label,
             "field": item.field,
-            "operator": item.operator,
-            "expected_value": item.expected_value,
+            "operator": reviewer_override.get("operator", item.operator),
+            "original_machine_operator": item.original_machine_operator or item.operator,
+            "expected_value": reviewer_override.get("expected_value", item.expected_value),
             "original_claim_text": item.original_claim_text,
             "original_machine_value": item.original_machine_value,
+            "is_disabled": item.is_disabled,
+            "is_user_overridden": item.is_user_overridden,
             "normalized_value": item.normalized_value,
             "normalization_details": item.normalization_details,
             "source_id": item.source_id,
@@ -1104,6 +1158,7 @@ def get_compiled_requirements(
             "application_cycle": item.application_cycle,
             "applicant_category": item.applicant_category,
             "compiler_version": item.compiler_version,
+            "parse_method": item.parse_method,
             "reviewer_override": item.reviewer_override,
             "reviewed_at": _now_iso(item.reviewed_at),
             "review_reason": item.review_reason,

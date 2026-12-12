@@ -26,7 +26,7 @@
 - Credentialed CORS is restricted to configured `CORS_ORIGINS`. Configure exact production origins and use HTTPS.
 - Grantly document records contain metadata and status only; the application does not accept or store document uploads and does not independently verify them.
 - Grantly's six demo opportunities are fictional and labeled as such. Recommendation fit is deterministic guidance, not an award probability.
-- Reviewer overrides to source-compiled requirements retain the original machine value, reviewer, timestamp, and reason separately.
+- Reviewer overrides to source-compiled requirements retain the immutable machine value and operator, record the reviewer/time/reason and before/after state in an audit table, and can be reset to the source value. Disabling a rule excludes it from eligibility evaluation while retaining its provenance.
 - Extracted source text and report snapshots are stored in the database. Original PDF binaries are not retained.
 - Back up the database before upgrades or moving between project bundles. Do not commit `.env`, local database files, or access tokens.
 

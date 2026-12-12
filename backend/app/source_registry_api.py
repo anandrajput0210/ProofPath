@@ -708,6 +708,7 @@ def create_scholarship_draft(
             label=requirement.label,
             field=requirement.field,
             operator=requirement.operator,
+            original_machine_operator=requirement.operator,
             expected_value=requirement.expected_value,
             original_claim_text=requirement.original_wording,
             required_document_id=requirement.required_document_id,

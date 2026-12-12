@@ -352,6 +352,7 @@ class ScholarshipRequirementRecord(Base):
     label: Mapped[str] = mapped_column(String(500), nullable=False)
     field: Mapped[str | None] = mapped_column(String(80), nullable=True)
     operator: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    original_machine_operator: Mapped[str | None] = mapped_column(String(40), nullable=True)
     expected_value: Mapped[Any | None] = mapped_column(JSON, nullable=True)
     original_claim_text: Mapped[str] = mapped_column(Text, nullable=False)
     required_document_id: Mapped[str | None] = mapped_column(String(120), nullable=True)
@@ -378,8 +379,27 @@ class ScholarshipRequirementRecord(Base):
     review_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     compiler_version: Mapped[str] = mapped_column(String(24), nullable=False)
     parse_method: Mapped[str] = mapped_column(String(24), nullable=False, default="deterministic")
+    is_disabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_user_overridden: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
+
+
+class RequirementOverrideAudit(Base):
+    __tablename__ = "requirement_override_audits"
+    __table_args__ = (
+        Index("ix_requirement_override_audits_requirement_id", "requirement_id"),
+        Index("ix_requirement_override_audits_actor_user_id", "actor_user_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    requirement_id: Mapped[str] = mapped_column(ForeignKey("scholarship_requirements.id", ondelete="CASCADE"), nullable=False)
+    actor_user_id: Mapped[str | None] = mapped_column(ForeignKey("user_accounts.id", ondelete="SET NULL"), nullable=True)
+    actor_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    actor_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    old_value: Mapped[dict] = mapped_column(JSON, nullable=False)
+    new_value: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
 class CompiledScholarshipFact(Base):
@@ -600,6 +620,11 @@ def apply_pending_migrations(engine=None) -> None:
                 "VALUES (5, 'gemini_requirement_fallback', CURRENT_TIMESTAMP) "
                 "ON CONFLICT (version) DO NOTHING"
             )
+            connection.exec_driver_sql(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (6, 'compiled_requirement_overrides', CURRENT_TIMESTAMP) "
+                "ON CONFLICT (version) DO NOTHING"
+            )
         return
 
     with target.connect() as connection:
@@ -690,6 +715,32 @@ def apply_pending_migrations(engine=None) -> None:
             migration_connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, name, applied_at) "
                 "VALUES (5, 'gemini_requirement_fallback', CURRENT_TIMESTAMP) "
+                "ON CONFLICT (version) DO NOTHING"
+            )
+
+    with target.connect() as connection:
+        applied_requirement_overrides = connection.execute(
+            text("SELECT 1 FROM schema_migrations WHERE version = 6")
+        ).first()
+    if not applied_requirement_overrides:
+        migration_path = Path(__file__).resolve().parents[1] / "migrations" / dialect / "006_compiled_requirement_overrides.sql"
+        if not migration_path.is_file():
+            raise RuntimeError(f"Required database migration is missing: {migration_path}")
+        statements = [statement.strip() for statement in migration_path.read_text(encoding="utf-8").split(";") if statement.strip()]
+        with target.begin() as migration_connection:
+            existing_columns = {
+                column["name"] for column in inspect(migration_connection).get_columns("scholarship_requirements")
+            }
+            for statement in statements:
+                lower_statement = statement.lower()
+                if lower_statement.startswith("alter table scholarship_requirements add column"):
+                    column_name = lower_statement.split("add column", 1)[1].strip().split()[0]
+                    if column_name in existing_columns:
+                        continue
+                migration_connection.exec_driver_sql(statement)
+            migration_connection.exec_driver_sql(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (6, 'compiled_requirement_overrides', CURRENT_TIMESTAMP) "
                 "ON CONFLICT (version) DO NOTHING"
             )
 

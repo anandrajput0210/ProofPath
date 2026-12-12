@@ -33,7 +33,7 @@ Open two PowerShell terminals from the repository root:
 
 Open the Local URL printed by Vite (normally `http://localhost:5173`). The API documentation is available at `http://127.0.0.1:8000/docs`.
 
-The application applies versioned SQLite or PostgreSQL migrations at startup, including additive migration 005 for requirement parser provenance. Back up an existing database before upgrading. For local HTTP development, `SESSION_COOKIE_SECURE=false` is required for account cookies; retain the secure default (`true`) for HTTPS deployments. Configure `CORS_ORIGINS` to the exact frontend origins because account requests use credentialed cookies.
+The application applies versioned SQLite or PostgreSQL migrations at startup, including additive migrations 005 (requirement parser provenance) and 006 (audited requirement overrides). Back up an existing database before upgrading. For local HTTP development, `SESSION_COOKIE_SECURE=false` is required for account cookies; retain the secure default (`true`) for HTTPS deployments. Configure `CORS_ORIGINS` to the exact frontend origins because account requests use credentialed cookies.
 
 The frontend presents four primary workflows: Opportunities, Audit New, Application Tracker, and Profile & Documents. Audit reports remain available in the existing project history. A completed audit exposes its persisted scholarship ID; signing in from the opportunity handoff links an anonymous project to the authenticated account through the project capability token and CSRF-protected session.
 
