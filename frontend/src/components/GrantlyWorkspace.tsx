@@ -4,6 +4,11 @@ import { AlertCircle, Bookmark, CheckCircle2, FileText, LogOut, RefreshCw, Searc
 import { getComparisonHighlights } from '../engine/comparison';
 import { formatRequirementStatus, generateNextActions } from '../engine/eligibility';
 import type { ScholarshipRecommendation } from '../engine/recommendations';
+import DocumentCenter from '../features/documents/DocumentCenter';
+import type { WorkspaceDocument } from '../features/documents/DocumentCenter';
+import ProfileForm from '../features/profile/ProfileForm';
+import TodayView from '../features/today/TodayView';
+import type { AppWorkflow, GrantProofWorkflow } from '../types/workflow';
 import type {
   Application,
   Scholarship,
@@ -40,7 +45,6 @@ type SourceReviewQueueItem = {
   evidence: ScholarshipRegistryEvidence[];
   requirements: Array<{ id: string; label: string; evidenceId: string | null; compilationStatus: string }>;
 };
-export type GrantProofWorkflow = 'opportunities' | 'profile' | 'applications';
 export type AuditHandoff = {
   projectId: string;
   projectToken: string;
@@ -48,7 +52,6 @@ export type AuditHandoff = {
 };
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
-const STUDY_LEVELS: NonNullable<StudentProfile['level']>[] = ['school', 'diploma', 'undergraduate', 'postgraduate', 'doctoral', 'other'];
 const EMPTY_PROFILE: StudentProfile = {
   name: '',
   email: '',
@@ -164,7 +167,7 @@ export default function GrantlyWorkspace({
   handoff,
 }: {
   workflow: GrantProofWorkflow;
-  onWorkflowChange: (workflow: GrantProofWorkflow) => void;
+  onWorkflowChange: (workflow: AppWorkflow) => void;
   handoff: AuditHandoff | null;
 }) {
   const [user, setUser] = useState<UserInfo | null>(null);
@@ -665,8 +668,8 @@ export default function GrantlyWorkspace({
     <section className="grantly-workspace">
       <header className="grantly-header">
         <div>
-          <span className="step-label">{workflow === 'opportunities' ? 'OPPORTUNITY DISCOVERY' : workflow === 'applications' ? 'APPLICATION TRACKER' : 'PROFILE & DOCUMENTS'}</span>
-          <h1>{workflow === 'opportunities' ? 'Find your next step.' : workflow === 'applications' ? 'Keep every application moving.' : 'Your profile and documents.'}</h1>
+          <span className="step-label">{workflow === 'opportunities' ? 'OPPORTUNITY DISCOVERY' : workflow === 'applications' ? 'APPLICATION TRACKER' : workflow === 'documents' ? 'DOCUMENT CENTER' : workflow === 'profile' ? 'STUDENT PROFILE' : 'TODAY'}</span>
+          <h1>{workflow === 'opportunities' ? 'Find your next step.' : workflow === 'applications' ? 'Keep every application moving.' : workflow === 'documents' ? 'Prepare your documents.' : workflow === 'profile' ? 'Your student profile.' : 'Your next step starts here.'}</h1>
           <p>Source-linked opportunities, clear eligibility status, and practical next steps in one private workspace.</p>
         </div>
         {user && <div className="grantly-user"><span>{user.email}</span><button className="secondary-button" type="button" onClick={signOut} disabled={busy}><LogOut size={14} /> Sign out</button></div>}
@@ -708,6 +711,14 @@ export default function GrantlyWorkspace({
         }}>Add opportunity</button></div>}
 
         {loading ? <div className="grantly-empty"><RefreshCw className="spin" size={18} /> Loading your GrantProof workspace…</div> : <>
+          {workflow === 'today' && <TodayView
+            recommendations={recommendations}
+            applications={applications}
+            documents={documents}
+            profile={profile}
+            onNavigate={onWorkflowChange}
+          />}
+
           {workflow === 'opportunities' && <section className="grantly-section">
             <div className="grantly-section-heading"><div><span className="step-label">MATCHES & NEXT ACTIONS</span><h2>Scholarship opportunities</h2><p>Recommendations are rule-based. A strong fit is not a prediction of award success.</p></div><span className="grantly-count">{recommendations.length} opportunities</span></div>
             <div className="grantly-discovery-filters" role="search" aria-label="Filter scholarship opportunities">
@@ -892,62 +903,21 @@ export default function GrantlyWorkspace({
           </section>}
 
           {workflow === 'profile' && <section className="grantly-section grantly-profile-grid">
-            <form className="grantly-panel" onSubmit={saveProfile}>
-              <div className="grantly-section-heading"><div><span className="step-label">YOUR INFORMATION</span><h2>Student profile</h2><p>Missing or incomparable data stays unresolved; no score or currency conversion is assumed.</p></div></div>
-              <div className="grantly-form-grid">
-                <label className="field-label">Full name<input value={profile.name} onChange={(event) => profileField('name', event.target.value)} maxLength={200} /></label>
-                <label className="field-label">Account email<input value={profile.email} readOnly /></label>
-                <label className="field-label">Date of birth<input type="date" value={profile.dateOfBirth || ''} onChange={(event) => profileField('dateOfBirth', event.target.value || null)} /></label>
-                <label className="field-label">Phone number<input type="tel" value={profile.phone || ''} onChange={(event) => profileField('phone', event.target.value || null)} maxLength={30} /></label>
-                <label className="field-label">District<input value={profile.district || ''} onChange={(event) => profileField('district', event.target.value || null)} maxLength={100} /></label>
-                <label className="field-label">Institution name<input value={profile.institutionName || ''} onChange={(event) => profileField('institutionName', event.target.value || null)} maxLength={200} /></label>
-                <label className="field-label">University or board<input value={profile.universityOrBoard || ''} onChange={(event) => profileField('universityOrBoard', event.target.value || null)} maxLength={200} /></label>
-                <label className="field-label">Course<input value={profile.course || ''} onChange={(event) => profileField('course', event.target.value || null)} maxLength={200} /></label>
-                <label className="field-label">Specialization<input value={profile.specialization || ''} onChange={(event) => profileField('specialization', event.target.value || null)} maxLength={200} /></label>
-                <label className="field-label">Current academic year<input value={profile.currentAcademicYear || ''} onChange={(event) => profileField('currentAcademicYear', event.target.value || null)} maxLength={30} /></label>
-                <label className="field-label">Current semester/year<input value={profile.currentSemesterOrYear || ''} onChange={(event) => profileField('currentSemesterOrYear', event.target.value || null)} maxLength={30} /></label>
-                <label className="field-label">Admission year<input type="number" min="1950" max="2100" value={profile.admissionYear || ''} onChange={(event) => profileField('admissionYear', event.target.value || null)} /></label>
-                <label className="field-label">Study level<select value={profile.level || ''} onChange={(event) => profileField('level', STUDY_LEVELS.find((value) => value === event.target.value) ?? null)}><option value="">Not provided</option>{STUDY_LEVELS.map((value) => <option key={value} value={value}>{value.replaceAll('_', ' ')}</option>)}</select></label>
-                <label className="field-label">Academic score (preserve original value)<input type="number" min="0" max="100" step="any" value={profile.gpa ?? ''} onChange={(event) => profileField('gpa', event.target.value === '' ? null : Number(event.target.value))} /></label>
-                <label className="field-label">Score scale (CGPA or percentage)<input value={profile.gpaScale || profile.gradingScale || ''} onChange={(event) => profileField('gpaScale', event.target.value || null)} placeholder="e.g. 10, 4, or percentage" maxLength={40} /></label>
-                <label className="field-label">Percentage, if applicable<input type="number" min="0" max="100" step="any" value={profile.percentage ?? ''} onChange={(event) => profileField('percentage', event.target.value === '' ? null : Number(event.target.value))} /></label>
-                <label className="field-label">CGPA, if applicable<input type="number" min="0" max="100" step="any" value={profile.cgpa ?? ''} onChange={(event) => profileField('cgpa', event.target.value === '' ? null : Number(event.target.value))} /></label>
-                <label className="field-label">Family income<input type="number" min="0" step="any" value={profile.familyIncome ?? ''} onChange={(event) => profileField('familyIncome', event.target.value === '' ? null : Number(event.target.value))} /></label>
-                <label className="field-label">Income period<select value={profile.incomePeriod || ''} onChange={(event) => profileField('incomePeriod', event.target.value === 'annual' || event.target.value === 'monthly' ? event.target.value : null)}><option value="">Not provided</option><option value="annual">Annual</option><option value="monthly">Monthly</option></select></label>
-                <label className="field-label">Income currency<input value={profile.incomeCurrency || ''} onChange={(event) => profileField('incomeCurrency', event.target.value.toUpperCase() || null)} placeholder="e.g. INR" maxLength={8} /></label>
-                <label className="field-label">Income source<input value={profile.incomeSource || ''} onChange={(event) => profileField('incomeSource', event.target.value || null)} maxLength={200} /></label>
-                <label className="field-label">Applicant category<input value={profile.category || ''} onChange={(event) => profileField('category', event.target.value || null)} maxLength={80} /></label>
-                <label className="field-label">Domicile<input value={profile.domicile || ''} onChange={(event) => profileField('domicile', event.target.value || null)} maxLength={100} /></label>
-                <label className="field-label">Disability status, if relevant<input value={profile.disabilityStatus || ''} onChange={(event) => profileField('disabilityStatus', event.target.value || null)} maxLength={100} /></label>
-                <label className="field-label">State / territory<input value={profile.state || ''} onChange={(event) => profileField('state', event.target.value || null)} maxLength={100} /></label>
-                <label className="field-label">Age<input type="number" min="0" max="120" value={profile.age ?? ''} onChange={(event) => profileField('age', event.target.value === '' ? null : Number(event.target.value))} /></label>
-                <label className="field-label">Age as-of date<input type="date" value={profile.ageAsOfDate || ''} onChange={(event) => profileField('ageAsOfDate', event.target.value || null)} /></label>
-              </div>
-              <div className="grantly-card-actions"><span className="grantly-muted"><ShieldCheck size={14} /> Private to your account</span><button className="primary-button" type="submit" disabled={busy}>Save profile</button></div>
-            </form>
-
-            <div className="grantly-panel">
-              <div className="grantly-section-heading"><div><span className="step-label">DOCUMENT CHECKLIST</span><h2>Document records</h2><p>Only names and statuses are stored here. This does not upload a file or verify a document.</p></div></div>
-              <form className="grantly-document-form" onSubmit={addDocument}>
-                <label className="field-label">Document name<input required value={documentLabel} onChange={(event) => setDocumentLabel(event.target.value)} maxLength={200} placeholder="Academic transcript" /></label>
-                <label className="field-label">Category<select value={documentCategory} onChange={(event) => setDocumentCategory(event.target.value)}><option>Academic</option><option>Financial</option><option>Identity</option><option>Other</option></select></label>
-                <button className="secondary-button" type="submit" disabled={busy || !documentLabel.trim()}>Mark as uploaded</button>
-              </form>
-              {!documents.length ? <p className="grantly-empty-copy">No document records yet.</p> : <div className="grantly-document-list">{documents.map((document) => <article key={document.id}>
-                <div><strong>{document.label}</strong><span>{document.category} · {statusLabel(document.status)}</span></div>
-                <div className="grantly-document-actions">
-                  {document.status !== 'issuer_verified' && <select aria-label={`Set ${document.label} status`} value={document.status} disabled={busy} onChange={(event) => changeDocumentStatus(document, event.target.value === 'uploaded' ? 'uploaded' : 'missing')}><option value="missing">Missing</option><option value="uploaded">Uploaded, unverified</option></select>}
-                  <label className="secondary-button grantly-upload-button">Upload private file
-                    <input type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" disabled={busy} onChange={(event) => { const file = event.target.files?.[0]; if (file) void uploadDocument(document, file); event.target.value = ''; }} />
-                  </label>
-                  {document.originalFilename && <a className="secondary-button" href={`${API_BASE}/api/grantly/documents/${encodeURIComponent(document.id)}/download`} target="_blank" rel="noreferrer">Preview</a>}
-                  {document.status === 'issuer_verified' && <span className="grantly-verified"><ShieldCheck size={13} /> Issuer verified</span>}
-                  {document.status === 'user_confirmed' && <span className="grantly-muted">User confirmed</span>}
-                  {document.status === 'expired' && <span className="grantly-muted">Expired</span>}
-                </div>
-              </article>)}</div>}
-            </div>
+            <ProfileForm profile={profile} busy={busy} onChange={profileField} onSave={saveProfile} />
           </section>}
+
+          {workflow === 'documents' && <DocumentCenter
+            documents={documents}
+            label={documentLabel}
+            category={documentCategory}
+            busy={busy}
+            apiBase={API_BASE}
+            onLabelChange={setDocumentLabel}
+            onCategoryChange={setDocumentCategory}
+            onAdd={addDocument}
+            onStatusChange={changeDocumentStatus}
+            onUpload={(document: WorkspaceDocument, file) => void uploadDocument(document, file)}
+          />}
 
           {workflow === 'applications' && <section className="grantly-section">
             <div className="grantly-section-heading"><div><span className="step-label">APPLICATION LIFECYCLE</span><h2>Preparation tracker</h2><p>Ready and submitted states require current eligibility, an open deadline, and a complete checklist.</p></div><span className="grantly-count">{applications.length} tracked</span></div>

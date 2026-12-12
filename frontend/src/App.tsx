@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import SourceCoverageMapView from './components/SourceCoverageMap';
-import GrantlyWorkspace, { type AuditHandoff, type GrantProofWorkflow } from './components/GrantlyWorkspace';
+import AppShell from './components/AppShell';
+import GrantlyWorkspace, { type AuditHandoff } from './components/GrantlyWorkspace';
+import type { AppWorkflow } from './types/workflow';
 import type { ChangeEvent, DragEvent } from 'react';
 import {
   AlertCircle,
@@ -15,7 +17,6 @@ import {
   Check,
   Sparkles,
   FileText,
-  Fingerprint,
   Globe,
   FolderOpen,
   Trash2,
@@ -443,7 +444,9 @@ function EvidenceCard({ claim }: { claim: VerifiedClaim }) {
 export default function App() {
   const inputRef = useRef<HTMLInputElement>(null);
   const evidenceDisclosureRef = useRef<HTMLDetailsElement>(null);
-  const [workflow, setWorkflow] = useState<GrantProofWorkflow | 'audit'>('opportunities');
+  const draftModalRef = useRef<HTMLElement>(null);
+  const draftModalOpenerRef = useRef<HTMLElement | null>(null);
+  const [workflow, setWorkflow] = useState<AppWorkflow>('today');
   const [auditHandoff, setAuditHandoff] = useState<AuditHandoff | null>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [urls, setUrls] = useState<string[]>([]);
@@ -505,12 +508,41 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!draftModal) return;
-    const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setDraftModal(null);
+    if (!draftModal) {
+      draftModalOpenerRef.current?.focus();
+      draftModalOpenerRef.current = null;
+      return;
+    }
+    const focusableSelector = 'button:not(:disabled),a[href],input:not(:disabled),textarea:not(:disabled),[tabindex]:not([tabindex="-1"])';
+    const getFocusable = () => [...(draftModalRef.current?.querySelectorAll<HTMLElement>(focusableSelector) ?? [])];
+    getFocusable()[0]?.focus();
+    const handleDialogKeys = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setDraftModal(null);
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusable = getFocusable();
+      if (!focusable.length) {
+        event.preventDefault();
+        draftModalRef.current?.focus();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      } else if (!draftModalRef.current?.contains(document.activeElement)) {
+        event.preventDefault();
+        first.focus();
+      }
     };
-    window.addEventListener('keydown', closeOnEscape);
-    return () => window.removeEventListener('keydown', closeOnEscape);
+    window.addEventListener('keydown', handleDialogKeys);
+    return () => window.removeEventListener('keydown', handleDialogKeys);
   }, [draftModal]);
 
   const sourceCount = savedSources.length + files.length + urls.length;
@@ -879,6 +911,7 @@ export default function App() {
     setDraftingKey(requirementKey);
     setDraftError('');
     setDraftCopied(false);
+    draftModalOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     try {
       const payload = await projectRequest(
         `/api/projects/${activeProject.id}/analysis-runs/${currentRunId}/inquiry-draft`,
@@ -926,24 +959,9 @@ export default function App() {
   const remainingVerificationGroups = groupedVerificationItems.slice(3);
   const findingsClaimCount = groupedFindings.reduce((total, item) => total + item.claimIds.length, 0);
 
+  const serviceStatus = configError ? 'API UNAVAILABLE' : config === null ? 'CHECKING API' : config.gemini_configured ? 'AUDIT READY' : 'AUDIT NOT CONFIGURED';
   return (
-    <main className="shell">
-      <header className="app-header">
-        <a className="brand" href="#top" aria-label="GrantProof home" onClick={(event) => { event.preventDefault(); setWorkflow('opportunities'); }}><span className="brand-mark"><Fingerprint size={21} /></span> GrantProof<span className="brand-dot">.</span></a>
-        <nav className="workflow-nav" aria-label="Primary workflows">
-          <button type="button" aria-current={workflow === 'opportunities' ? 'page' : undefined} className={workflow === 'opportunities' ? 'is-active' : ''} onClick={() => setWorkflow('opportunities')}><FileText size={15} />Opportunities</button>
-          <button type="button" aria-current={workflow === 'audit' ? 'page' : undefined} className={workflow === 'audit' ? 'is-active' : ''} onClick={() => setWorkflow('audit')}><ScanSearch size={15} />Audit New</button>
-          <button type="button" aria-current={workflow === 'applications' ? 'page' : undefined} className={workflow === 'applications' ? 'is-active' : ''} onClick={() => setWorkflow('applications')}><ClipboardCheck size={15} />Application Tracker</button>
-          <button type="button" aria-current={workflow === 'profile' ? 'page' : undefined} className={workflow === 'profile' ? 'is-active' : ''} onClick={() => setWorkflow('profile')}><ShieldCheck size={15} />Profile &amp; Documents</button>
-        </nav>
-        <div className="nav-right" aria-live="polite">
-          <span className="nav-label">
-            <span className={`live-dot ${config?.gemini_configured ? '' : 'offline-dot'}`} />
-            {configError ? 'API UNAVAILABLE' : config === null ? 'API CONNECTION · CHECKING' : config.gemini_configured ? 'AUDIT READY' : 'AUDIT NOT CONFIGURED'}
-          </span>
-        </div>
-      </header>
-
+    <AppShell activeWorkflow={workflow} status={serviceStatus} onNavigate={setWorkflow}>
       {configError && <div className="error-panel app-config-error" role="alert"><AlertCircle size={18} /><div><strong>Could not load service configuration</strong><p>{configError} Confirm that the API is running, then refresh this page.</p></div></div>}
       {config && !config.gemini_configured && <div className="setup-panel app-config-warning" role="status"><strong>Audits are not configured yet.</strong><p>The account and opportunity workflows remain available. Add the required AI key to the backend configuration to run an audit.</p></div>}
 
@@ -1292,7 +1310,7 @@ export default function App() {
         <div className="caution"><strong>Evidence limitation</strong><p>{result.message} A matched quotation verifies text presence on the cited page. It does not prove that the claim is correct, current, official, or applicable to a particular applicant.</p></div>
         {draftError && <div className="error-panel inquiry-error"><AlertCircle size={17} /><div><strong>Inquiry draft unavailable</strong><p>{draftError}</p></div><button className="text-button" type="button" onClick={() => setDraftError('')}>Dismiss</button></div>}
         {draftModal && <div className="draft-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setDraftModal(null); }}>
-          <section className="draft-modal" role="dialog" aria-modal="true" aria-labelledby="draft-modal-title">
+          <section className="draft-modal" ref={draftModalRef} role="dialog" aria-modal="true" aria-labelledby="draft-modal-title" tabIndex={-1}>
             <div className="draft-modal-header"><div><span className="step-label">GEMINI-ASSISTED COMMUNICATION</span><h2 id="draft-modal-title">Official inquiry draft</h2><p>For clarification about: {draftModal.requirementName}{draftModal.subfieldName ? ` · ${draftModal.subfieldName}` : ''}</p></div><button className="icon-close-button" type="button" onClick={() => setDraftModal(null)} aria-label="Close inquiry draft"><X size={18} /></button></div>
             <div className="draft-grounding-note"><ShieldCheck size={15} /><span>{draftModal.hasValidatedEvidence ? 'This draft uses accepted, page-checked claims from this saved report. Review the exact excerpts below before sending.' : 'No validated evidence was identified for this requirement in the selected report. This draft asks the authority to clarify the rule; it does not assert that the rule is absent.'}</span></div>
             {draftModal.evidenceReferences.length > 0 && <div className="draft-evidence-refs"><strong>Verified source excerpts used</strong>{draftModal.evidenceReferences.map((ref, index) => <article className="draft-evidence-ref" key={`${ref.source_name}-${ref.page_number}-${index}`}><span>{ref.source_name} · p. {ref.page_number} · {ref.validation_status === 'exact_match' ? 'exact text match' : 'whitespace-normalized match'}</span><blockquote>“{ref.quotation}”</blockquote></article>)}</div>}
@@ -1305,7 +1323,6 @@ export default function App() {
       </section>}
 
       </>}
-      <footer><span>GRANTPROOF · SCHOLARSHIP RESEARCH AND APPLICATION SUPPORT</span><span>Evidence before assurance.</span></footer>
-    </main>
+    </AppShell>
   );
 }
