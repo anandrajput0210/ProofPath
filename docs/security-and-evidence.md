@@ -8,6 +8,7 @@
 - A quotation match confirms text presence; it does not prove the interpretation is correct, the source is authoritative, or the information is current or applicable to an applicant.
 - A failed source is not treated as evidence that a requirement is missing. Findings are scoped to successfully reviewed material.
 - Missing support is reported as `No validated evidence identified`, not as proof that a fact does not exist.
+- Requirement compilation uses deterministic parsing first. A Gemini fallback may classify only verified claims in supported income, academic, residency/category, or document subfields; every source snippet is revalidated and fallback rules remain marked for human verification. Numeric values are derived from cited text, never accepted from the model. Unsupported criteria (including age details without the required explicit context, full-time enrolment, and institution recognition) remain unresolved and traceable.
 
 ## Comparison rules
 
@@ -21,11 +22,13 @@
 
 - Project creation issues a high-entropy capability token. The database stores its SHA-256 hash; project endpoints require the token in `X-Project-Token`.
 - The browser stores the token in local storage so the project can be reopened in that browser. Anyone who obtains the token can access that project. This is a prototype access model, not account-based authentication.
-- Grantly accounts use Argon2id password hashes and opaque, hashed, expiring sessions in an HttpOnly cookie. Unsafe authenticated requests also require a CSRF token. Cookie security defaults to `Secure`; disable it only for local HTTP development.
-- Credentialed CORS is restricted to configured `CORS_ORIGINS`. Configure exact production origins and use HTTPS.
+- Grantly accounts use Argon2id password hashes and opaque, hashed sessions in an HttpOnly cookie. Unknown-account logins perform a dummy password verification; login attempts are rate-limited per IP and normalized email. Sessions are revoked on logout and expire after 30 minutes idle or 14 days absolute.
+- Unsafe authenticated mutations require a CSRF token. Login and registration reject unconfigured `Origin` values and require CSRF when an active account session is already present.
+- Credentialed CORS is restricted to a non-empty, explicit `CORS_ORIGINS` allowlist, including `PUT` and `X-CSRF-Token`. Configure exact production origins and use HTTPS. Cookies default to `Secure; SameSite=Lax`; configure `SESSION_COOKIE_SAMESITE` as needed. `APP_ENV=production` requires Secure cookies and adds the `__Host-` prefix.
+- `/api/profile/me` and `/api/grantly/profile` share one persisted profile service. The `/api/profile/me` contract validates GPA 0–10, non-negative family income, supported study levels, and canonical state/category values. User identity always comes from the authenticated session, not a client-supplied user id.
 - Grantly document records contain metadata and status only; the application does not accept or store document uploads and does not independently verify them.
 - Grantly's six demo opportunities are fictional and labeled as such. Recommendation fit is deterministic guidance, not an award probability.
-- Reviewer overrides to source-compiled requirements retain the original machine value, reviewer, timestamp, and reason separately.
+- Reviewer overrides to source-compiled requirements retain the immutable machine value and operator, record the reviewer/time/reason and before/after state in an audit table, and can be reset to the source value. Disabling a rule excludes it from eligibility evaluation while retaining its provenance.
 - Extracted source text and report snapshots are stored in the database. Original PDF binaries are not retained.
 - Back up the database before upgrades or moving between project bundles. Do not commit `.env`, local database files, or access tokens.
 

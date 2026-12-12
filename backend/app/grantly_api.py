@@ -4,16 +4,17 @@ import re
 import uuid
 import hashlib
 import mimetypes
+import secrets
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile, File, Response
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.auth_api import get_current_user
+from app.auth_api import get_current_user, get_optional_current_user
 from app.database import (
     ApplicationChecklistRecord,
     ApplicationRecord,
@@ -27,15 +28,18 @@ from app.database import (
     StudentDocument,
     StudentProfileModel,
     ProfileFactHistory,
+    RequirementOverrideAudit,
+    ResearchProject,
     UserAccount,
     get_db,
     utc_now,
 )
 from app.grantly_seed import ensure_demo_catalogue
-from app.requirement_compiler import fact_supersession_statuses
+from app.requirement_compiler import _CATEGORIES, _LEVELS, _STATES, fact_supersession_statuses
 from app.document_storage import ALLOWED_DOCUMENT_TYPES, LocalDocumentStorage, MAX_DOCUMENT_BYTES
 
 router = APIRouter(prefix="/api/grantly", tags=["Grantly"])
+profile_router = APIRouter(prefix="/api/profile", tags=["profile"])
 _APPLICATION_STAGES = {"saved", "preparing", "ready", "applied", "under_review", "completed"}
 _OPERATORS = {
     "equals", "not_equals", "greater_than", "less_than", "greater_than_or_equal",
@@ -91,6 +95,41 @@ class ProfilePatch(BaseModel):
         return value
 
 
+class ProfileMeUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=200)
+    level: Literal["undergraduate", "postgraduate", "doctoral"] | None = None
+    gpa: float | None = Field(default=None, ge=0, le=10)
+    familyIncome: float | None = Field(default=None, ge=0)
+    category: str | None = Field(default=None, max_length=80)
+    state: str | None = Field(default=None, max_length=100)
+
+    @field_validator("category")
+    @classmethod
+    def canonicalize_category(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        normalized = " ".join(value.casefold().split())
+        canonical = _CATEGORIES.get(normalized)
+        if canonical is None and normalized == "other":
+            canonical = "other"
+        if canonical is None:
+            raise ValueError("Choose a supported canonical applicant category.")
+        return canonical
+
+    @field_validator("state")
+    @classmethod
+    def canonicalize_state(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        normalized = " ".join(value.casefold().split())
+        canonical = _STATES.get(normalized)
+        if canonical is None:
+            raise ValueError("Choose a supported state or union territory.")
+        return canonical
+
+
 class DocumentCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -135,7 +174,13 @@ class ApplicationPatch(BaseModel):
 class RequirementReviewPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    expected_value: str | int | float | bool | list[str | int | float | bool] | None = None
+    expected_value: Any = Field(default=None, validation_alias=AliasChoices("expected_value", "value"))
+    operator: Literal[
+        "equals", "not_equals", "greater_than", "less_than",
+        "greater_than_or_equal", "less_than_or_equal", "one_of", "exists",
+    ] | None = None
+    is_disabled: bool | None = None
+    reset_to_source_value: bool = False
     reason: str = Field(min_length=8, max_length=1000)
 
 
@@ -268,13 +313,17 @@ def _requirement_payload(db: Session, requirement: ScholarshipRequirementRecord)
                 "applicantCategory": requirement.applicant_category,
             }
     effective_expected_value = requirement.expected_value
+    effective_operator = requirement.operator
     if isinstance(requirement.reviewer_override, dict) and "expected_value" in requirement.reviewer_override:
         effective_expected_value = requirement.reviewer_override["expected_value"]
+    if isinstance(requirement.reviewer_override, dict) and "operator" in requirement.reviewer_override:
+        effective_operator = requirement.reviewer_override["operator"]
     payload = {
         "id": requirement.id,
         "label": requirement.label,
         "field": requirement.field,
-        "operator": requirement.operator,
+        "operator": effective_operator,
+        "originalMachineOperator": requirement.original_machine_operator or requirement.operator,
         "expectedValue": effective_expected_value,
         "expectedValueScale": requirement.expected_value_scale,
         "expectedPeriod": requirement.expected_period,
@@ -282,9 +331,12 @@ def _requirement_payload(db: Session, requirement: ScholarshipRequirementRecord)
         "expectedAsOfDate": requirement.expected_as_of_date,
         "requiredDocumentId": requirement.required_document_id,
         "failureAction": requirement.failure_action,
-        "enabled": requirement.compilation_status not in {"disabled", "superseded"},
+        "enabled": not requirement.is_disabled and requirement.compilation_status not in {"disabled", "superseded"},
+        "isDisabled": requirement.is_disabled,
+        "isUserOverridden": requirement.is_user_overridden,
         "compilationStatus": requirement.compilation_status,
         "originalMachineValue": requirement.original_machine_value,
+        "parseMethod": requirement.parse_method,
         "normalizedValue": requirement.normalized_value,
         "normalizationDetails": requirement.normalization_details,
         "extractedUnit": (
@@ -434,6 +486,192 @@ def _accessible_scholarship(db: Session, user: UserAccount, scholarship_id: str)
     ):
         raise HTTPException(status_code=404, detail="Scholarship not found.")
     return scholarship
+
+
+def _requirement_review_actor(
+    db: Session,
+    scholarship: ScholarshipRecord,
+    requirement: ScholarshipRequirementRecord,
+    user: UserAccount | None,
+    project_token: str | None,
+    expected_project_id: str | None = None,
+) -> tuple[str, str | None] | None:
+    if scholarship.is_demo or scholarship.provenance != "proofpath_compiled":
+        return None
+    project = db.get(ResearchProject, requirement.project_id) if requirement.project_id else None
+    if expected_project_id and (
+        requirement.project_id != expected_project_id or project is None or project.id != expected_project_id
+    ):
+        return None
+    token_hash = hashlib.sha256(project_token.encode("utf-8")).hexdigest() if project_token else None
+    token_valid = bool(
+        project is not None
+        and token_hash
+        and secrets.compare_digest(token_hash, project.access_token_hash)
+    )
+    if token_valid:
+        return "project_token", token_hash
+    user_owns_scholarship = bool(
+        user
+        and scholarship.owner_user_id == user.id
+        and (project is None or project.owner_user_id == user.id)
+    )
+    if user_owns_scholarship:
+        return "user", None
+    return None
+
+
+def _validated_review_value(
+    requirement: ScholarshipRequirementRecord,
+    value: Any,
+    operator: str,
+) -> Any:
+    if requirement.field == "__document__":
+        if operator != "exists" or value is not None:
+            raise HTTPException(status_code=422, detail="A document requirement only supports exists without an editable value.")
+        return None
+    if requirement.field in {"gpa", "familyIncome", "age"}:
+        if operator == "exists":
+            if value is not None:
+                raise HTTPException(status_code=422, detail="An exists operator cannot include a numeric value.")
+            return None
+        if operator not in {"greater_than", "less_than", "greater_than_or_equal", "less_than_or_equal"}:
+            raise HTTPException(status_code=422, detail="This numeric requirement does not support the selected operator.")
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            raise HTTPException(status_code=422, detail="The reviewed value must be a non-negative number.")
+        try:
+            numeric_value = Decimal(str(value).strip())
+        except (InvalidOperation, ValueError):
+            raise HTTPException(status_code=422, detail="The reviewed value must be a non-negative number.")
+        if not numeric_value.is_finite() or numeric_value < 0:
+            raise HTTPException(status_code=422, detail="The reviewed value must be a non-negative number.")
+        if requirement.field == "age" and numeric_value > 120:
+            raise HTTPException(status_code=422, detail="The reviewed age threshold must not exceed 120.")
+        if requirement.field == "gpa":
+            scale = requirement.expected_value_scale
+            maximum = {"percentage": Decimal(100), "10": Decimal(10), "4": Decimal(4)}.get(scale or "")
+            if maximum is None or numeric_value > maximum:
+                raise HTTPException(status_code=422, detail="The reviewed GPA value must fit its explicitly stated scale.")
+        return value
+
+    choices: dict[str, str]
+    if requirement.field == "state":
+        choices = {value.casefold(): value for value in set(_STATES.values())}
+    elif requirement.field == "category":
+        choices = {value.casefold(): value for value in set(_CATEGORIES.values())}
+    elif requirement.field == "level":
+        choices = {value.casefold(): value for value in set(_LEVELS.values())}
+    else:
+        raise HTTPException(status_code=422, detail="This requirement field cannot be user-overridden.")
+    if operator == "one_of":
+        if requirement.field != "state" or not isinstance(value, list) or not value:
+            raise HTTPException(status_code=422, detail="one_of requires a non-empty list of canonical states.")
+        normalized = []
+        for item in value:
+            if not isinstance(item, str) or item.strip().casefold() not in choices:
+                raise HTTPException(status_code=422, detail="The reviewed value is not canonical for this field.")
+            normalized.append(choices[item.strip().casefold()])
+        return list(dict.fromkeys(normalized))
+    if operator not in {"equals", "not_equals"} or not isinstance(value, str):
+        raise HTTPException(status_code=422, detail="This categorical requirement needs a canonical scalar value.")
+    canonical = choices.get(value.strip().casefold())
+    if canonical is None:
+        raise HTTPException(status_code=422, detail="The reviewed value is not canonical for this field.")
+    return canonical
+
+
+def _effective_review_state(requirement: ScholarshipRequirementRecord) -> dict[str, Any]:
+    overrides = requirement.reviewer_override if isinstance(requirement.reviewer_override, dict) else {}
+    return {
+        "value": overrides.get("expected_value", requirement.expected_value),
+        "operator": overrides.get("operator", requirement.operator),
+        "is_disabled": requirement.is_disabled,
+        "is_user_overridden": requirement.is_user_overridden,
+        "review_note": requirement.review_reason,
+    }
+
+
+def _apply_requirement_review(
+    db: Session,
+    scholarship: ScholarshipRecord,
+    requirement: ScholarshipRequirementRecord,
+    payload: RequirementReviewPatch,
+    user: UserAccount | None,
+    actor_type: str,
+    actor_token_hash: str | None,
+) -> dict[str, Any]:
+    reason = payload.reason.strip()
+    if len(reason) < 8:
+        raise HTTPException(status_code=422, detail="The review reason must contain at least eight non-space characters.")
+    fields_set = payload.model_fields_set
+    if "is_disabled" in fields_set and payload.is_disabled is None:
+        raise HTTPException(status_code=422, detail="is_disabled must be a boolean when supplied.")
+    if payload.reset_to_source_value and fields_set.intersection({"expected_value", "operator", "is_disabled"}):
+        raise HTTPException(status_code=422, detail="Reset to source value cannot be combined with edited fields.")
+    if not payload.reset_to_source_value and not fields_set.intersection({"expected_value", "operator", "is_disabled"}):
+        raise HTTPException(status_code=422, detail="Provide an override, disable action, or reset to source value.")
+
+    old_state = _effective_review_state(requirement)
+    overrides = dict(requirement.reviewer_override) if isinstance(requirement.reviewer_override, dict) else {}
+    if payload.reset_to_source_value:
+        requirement.reviewer_override = None
+        requirement.is_disabled = False
+        requirement.is_user_overridden = False
+        has_source_verification_note = bool(
+            isinstance(requirement.normalization_details, dict)
+            and requirement.normalization_details.get("verification_note")
+        )
+        requirement.compilation_status = (
+            "needs_review"
+            if requirement.parse_method == "gemini" or has_source_verification_note
+            else "compiled"
+        )
+    else:
+        effective_operator = payload.operator if "operator" in fields_set else old_state["operator"]
+        effective_value = payload.expected_value if "expected_value" in fields_set else old_state["value"]
+        validated_value = _validated_review_value(requirement, effective_value, effective_operator)
+        if "expected_value" in fields_set:
+            overrides["expected_value"] = validated_value
+        if "operator" in fields_set:
+            overrides["operator"] = effective_operator
+        if payload.is_disabled is not None:
+            requirement.is_disabled = payload.is_disabled
+            overrides["is_disabled"] = payload.is_disabled
+        if fields_set.intersection({"expected_value", "operator", "is_disabled"}):
+            requirement.is_user_overridden = True
+        requirement.reviewer_override = overrides or None
+        if (
+            fields_set.intersection({"expected_value", "operator"})
+            and requirement.compilation_status == "needs_review"
+            and not requirement.is_disabled
+        ):
+            requirement.compilation_status = "compiled"
+
+    requirement.reviewed_by_user_id = user.id if user else None
+    requirement.reviewed_at = utc_now()
+    requirement.review_reason = reason
+    new_state = _effective_review_state(requirement)
+    db.add(RequirementOverrideAudit(
+        id=str(uuid.uuid4()),
+        requirement_id=requirement.id,
+        actor_user_id=user.id if user else None,
+        actor_type=actor_type,
+        actor_token_hash=actor_token_hash,
+        old_value=old_state,
+        new_value=new_state,
+        created_at=utc_now(),
+    ))
+    db.commit()
+    db.refresh(requirement)
+    return {
+        "requirement": _requirement_payload(db, requirement),
+        "original_machine_value": requirement.original_machine_value,
+        "original_machine_operator": requirement.original_machine_operator,
+        "reviewed_by_user_id": requirement.reviewed_by_user_id,
+        "reviewed_at": _iso(requirement.reviewed_at),
+        "review_reason": requirement.review_reason,
+        "is_user_overridden": requirement.is_user_overridden,
+    }
 
 
 def _profile_value(profile: StudentProfileModel, field: str) -> Any:
@@ -622,7 +860,11 @@ def _assessment(db: Session, user: UserAccount, scholarship: ScholarshipRecord, 
         item.id: item
         for item in db.scalars(select(StudentDocument).where(StudentDocument.user_id == user.id)).all()
     }
-    results = [_evaluate_requirement(item, profile, documents) for item in requirements]
+    results = [
+        _evaluate_requirement(item, profile, documents)
+        for item in requirements
+        if item["enabled"]
+    ]
     blockers = [item for item in results if item["status"] != "matched"]
     scored_results = [item for item in results if item["status"] != "needs_review"]
     matched = sum(item["status"] == "matched" for item in scored_results)
@@ -737,6 +979,31 @@ def update_profile(
     user: UserAccount = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    return _update_profile_fields(db, user, payload.model_dump(exclude_unset=True))
+
+
+@profile_router.get("/me")
+def get_my_profile(
+    user: UserAccount = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return _profile_payload(_get_or_create_profile(db, user), user)
+
+
+@profile_router.put("/me")
+def update_my_profile(
+    payload: ProfileMeUpdate,
+    user: UserAccount = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return _update_profile_fields(db, user, payload.model_dump(exclude_unset=True))
+
+
+def _update_profile_fields(
+    db: Session,
+    user: UserAccount,
+    updates: dict[str, Any],
+) -> dict[str, Any]:
     profile = _get_or_create_profile(db, user)
     columns = {
         "name": "name",
@@ -770,7 +1037,7 @@ def update_profile(
         "ageAsOfDate": "age_as_of_date",
         "attributes": "attributes",
     }
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    for key, value in updates.items():
         if key == "email":
             continue
         if key == "name" and isinstance(value, str):
@@ -979,14 +1246,13 @@ def review_compiled_requirement(
     scholarship_id: str,
     requirement_id: str,
     payload: RequirementReviewPatch,
-    user: UserAccount = Depends(get_current_user),
+    x_project_token: str | None = Header(default=None),
+    user: UserAccount | None = Depends(get_optional_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
-    scholarship = _accessible_scholarship(db, user, scholarship_id)
-    if scholarship.is_demo or scholarship.provenance != "proofpath_compiled":
+    scholarship = db.get(ScholarshipRecord, scholarship_id)
+    if scholarship is None:
         raise HTTPException(status_code=404, detail="Source-compiled requirement not found.")
-    if "expected_value" not in payload.model_fields_set:
-        raise HTTPException(status_code=422, detail="Provide an explicit reviewed expected_value.")
     requirement = db.scalar(
         select(ScholarshipRequirementRecord).where(
             ScholarshipRequirementRecord.id == requirement_id,
@@ -995,24 +1261,10 @@ def review_compiled_requirement(
     )
     if requirement is None:
         raise HTTPException(status_code=404, detail="Source-compiled requirement not found.")
-    reason = payload.reason.strip()
-    if len(reason) < 8:
-        raise HTTPException(status_code=422, detail="The review reason must contain at least eight non-space characters.")
-    requirement.reviewer_override = {"expected_value": payload.expected_value}
-    requirement.reviewed_by_user_id = user.id
-    requirement.reviewed_at = utc_now()
-    requirement.review_reason = reason
-    if requirement.compilation_status == "needs_review":
-        requirement.compilation_status = "compiled"
-    db.commit()
-    db.refresh(requirement)
-    return {
-        "requirement": _requirement_payload(db, requirement),
-        "original_machine_value": requirement.original_machine_value,
-        "reviewed_by_user_id": requirement.reviewed_by_user_id,
-        "reviewed_at": _iso(requirement.reviewed_at),
-        "review_reason": requirement.review_reason,
-    }
+    actor = _requirement_review_actor(db, scholarship, requirement, user, x_project_token)
+    if actor is None:
+        raise HTTPException(status_code=404, detail="Source-compiled requirement not found.")
+    return _apply_requirement_review(db, scholarship, requirement, payload, user if actor[0] == "user" else None, actor[0], actor[1])
 
 
 @router.get("/scholarships/{scholarship_id}/eligibility")

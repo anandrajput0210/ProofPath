@@ -280,13 +280,14 @@ export function evaluateEligibility(
   scholarship: Scholarship,
   documents: DocumentRecord[],
 ): EligibilityAssessment {
-  const results = scholarship.requirements.map((requirement) => evaluateRequirement(profile, requirement, documents));
+  const activeRequirements = scholarship.requirements.filter((requirement) =>
+    requirement.enabled !== false &&
+    !['disabled', 'superseded'].includes(requirement.compilationStatus ?? ''),
+  );
+  const results = activeRequirements.map((requirement) => evaluateRequirement(profile, requirement, documents));
   const blockers = results.filter((result) => result.status !== 'matched');
   const scoredResults = results.filter((result) => {
-    const requirement = scholarship.requirements.find((item) => item.id === result.requirementId);
-    return result.status !== 'needs_review' &&
-      requirement?.enabled !== false &&
-      !['needs_review', 'disabled', 'superseded'].includes(requirement?.compilationStatus ?? '');
+    return result.status !== 'needs_review';
   });
   const decisionStatus = results.length === 0
     ? 'insufficient_information'

@@ -49,7 +49,11 @@ export type ScholarshipRequirement = {
   requiredDocumentId?: string;
   failureAction?: string;
   enabled?: boolean;
+  isDisabled?: boolean;
+  isUserOverridden?: boolean;
   compilationStatus?: RequirementCompilationStatus;
+  parseMethod?: 'deterministic' | 'gemini';
+  originalMachineOperator?: RequirementOperator;
   originalMachineValue?: RequirementScalar | RequirementScalar[] | null;
   normalizedValue?: string | null;
   normalizationDetails?: Record<string, unknown> | null;

@@ -33,9 +33,13 @@ Open two PowerShell terminals from the repository root:
 
 Open the Local URL printed by Vite (normally `http://localhost:5173`). The API documentation is available at `http://127.0.0.1:8000/docs`.
 
-The application applies versioned SQLite or PostgreSQL migrations at startup. Back up an existing database before upgrading. For local HTTP development, `SESSION_COOKIE_SECURE=false` is required for account cookies; retain the secure default (`true`) for HTTPS deployments. Configure `CORS_ORIGINS` to the exact frontend origins because account requests use credentialed cookies.
+The application applies versioned SQLite or PostgreSQL migrations at startup, including additive migrations 005 (requirement parser provenance), 006 (audited requirement overrides), and 007 (session idle-expiry tracking). Back up an existing database before upgrading. For local HTTP development, set `SESSION_COOKIE_SECURE=false`; retain the secure default (`true`) for HTTPS deployments. `SESSION_COOKIE_SAMESITE` accepts `lax`, `strict`, or `none` (`none` requires Secure cookies). Production (`APP_ENV=production`) uses `__Host-` cookie names and requires Secure cookies. Configure `CORS_ORIGINS` to exact frontend origins because account requests use credentialed cookies.
 
-The frontend presents four primary workflows: Opportunities, Audit New, Application Tracker, and Profile & Documents. Audit reports remain available in the existing project history. A completed audit exposes its persisted scholarship ID; signing in from the opportunity handoff links an anonymous project to the authenticated account through the project capability token and CSRF-protected session.
+Account login attempts are limited per client IP and normalized email (defaults: 5 attempts per 60 seconds; configurable with `LOGIN_RATE_LIMIT` and `LOGIN_RATE_WINDOW_SECONDS`). Sessions expire after 30 minutes idle or 14 days absolute. The authenticated `/api/profile/me` GET/PUT endpoints use the persisted Grantly profile; its GPA range is 0–10 and it does not convert other academic scales.
+
+The frontend uses a responsive sidebar/drawer with six workflows: Today, Opportunities, Audit New, Application Tracker, Document Center, and Student Profile. Today summarizes account data and gives deadline-driven actions only for non-demo recommendations; fictional seed records stay labelled as examples. The Grantly-inspired design tokens are CSS variables in `frontend/src/styles.css`; Tailwind is not installed. Audit reports remain available in the existing project history. A completed audit exposes its persisted scholarship ID; signing in from the opportunity handoff links an anonymous project to the authenticated account through the project capability token and CSRF-protected session. See [the UI audit](ui-audit.md) for before/after screenshots and observed differences.
+
+`GET /api/scholarships` returns only fictional demo seeds and compiled scholarships from the signed-in user's owned projects with a completed run. `GET /api/projects/{project_id}/scholarship` returns the compiled evidence, conflict warnings, and whether the latest run is outdated; it accepts either the project token or the owning user's session.
 
 ## Tests and build
 
@@ -57,7 +61,7 @@ npx tsc --noEmit
 npm run build
 ```
 
-The automated suites mock Gemini and external HTTP requests. They validate deterministic application behavior, not the availability or semantic accuracy of a live model. Frontend eligibility-engine tests run independently from the backend API tests. Test scenario instructions are in [Validation scenarios](validation-scenarios.md).
+The automated suites mock Gemini and external HTTP requests, including compiler fallback responses. They validate deterministic application behavior, not the availability or semantic accuracy of a live model. Frontend eligibility-engine tests run independently from the backend API tests. Test scenario instructions are in [Validation scenarios](validation-scenarios.md).
 
 ## Environment variables
 

@@ -192,6 +192,7 @@ class Phase5PersistenceTests(unittest.TestCase):
     def test_new_compilation_supersedes_requirements_absent_from_current_run(self):
         from app.analysis_engine import VerifiedClaim
         from app.database import ProjectSource, ResearchProject, ScholarshipRequirementRecord
+        from app.grantly_api import RequirementReviewPatch, _apply_requirement_review
         from app.project_api import _persist_compilation, _row_to_source
 
         project, token = self.create_project()
@@ -267,6 +268,25 @@ class Phase5PersistenceTests(unittest.TestCase):
 
         with database.get_session_factory()() as db:
             project_row = db.get(ResearchProject, project["id"])
+            scholarship_row = db.query(ScholarshipRecord).filter_by(project_id=project["id"]).one()
+            income_requirement = db.scalar(
+                select(ScholarshipRequirementRecord).where(
+                    ScholarshipRequirementRecord.project_id == project["id"],
+                    ScholarshipRequirementRecord.field == "familyIncome",
+                )
+            )
+            _apply_requirement_review(
+                db,
+                scholarship_row,
+                income_requirement,
+                RequirementReviewPatch(
+                    expected_value=400000,
+                    reason="Confirmed against the current source quotation.",
+                ),
+                user=None,
+                actor_type="project_token",
+                actor_token_hash="test-token-hash",
+            )
             _persist_compilation(
                 db, project_row, "run-3", [income_claim], [source_material],
                 project["scholarship_name"], "2026-27", None,
@@ -282,6 +302,11 @@ class Phase5PersistenceTests(unittest.TestCase):
             sum(item.compilation_status == "compiled" for item in all_requirements),
             1,
         )
+        current_income = next(item for item in all_requirements if item.field == "familyIncome")
+        self.assertEqual(current_income.expected_value, "500000")
+        self.assertEqual(current_income.original_machine_value, "5")
+        self.assertEqual(current_income.reviewer_override, {"expected_value": 400000})
+        self.assertTrue(current_income.is_user_overridden)
 
     def test_income_unit_conflict_is_persisted_with_review_evidence(self):
         from app.analysis_engine import VerifiedClaim

@@ -20,8 +20,15 @@ from starlette.concurrency import run_in_threadpool
 from app.ai_extraction import extract_claims_for_sources_with_gemini
 from app.analysis_engine import REQUIREMENTS, build_multi_source_report
 from app.auth_api import get_current_user, get_optional_current_user
+from app.grantly_api import (
+    RequirementReviewPatch,
+    _scholarship_payload,
+    _apply_requirement_review,
+    _requirement_review_actor,
+)
 from app.database import (
     AnalysisRun,
+    CompiledScholarshipFact,
     CompiledScholarshipFact,
     FindingClaim,
     ProjectRequirement,
@@ -32,6 +39,7 @@ from app.database import (
     RunVerificationTask,
     ScholarshipRecord,
     ScholarshipRequirementRecord,
+    ScholarshipRecord,
     UnresolvedScholarshipClaim,
     UserAccount,
     get_db,
@@ -46,6 +54,7 @@ from app.source_ingestion import (
     extract_pdf_source,
     fetch_url_source,
 )
+from app.grantly_seed import ensure_demo_catalogue
 from app.requirement_compiler import (
     SourceContext,
     compile_verified_claims,
@@ -149,6 +158,24 @@ def _authorized_project(db: Session, project_id: str, token: str | None) -> Rese
     if not secrets.compare_digest(supplied_hash, project.access_token_hash):
         raise HTTPException(status_code=403, detail="Project access token is invalid.")
     return project
+
+
+def _authorized_project_for_user(
+    db: Session,
+    project_id: str,
+    token: str | None,
+    user: UserAccount | None,
+) -> ResearchProject:
+    project = db.get(ResearchProject, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    if token:
+        supplied_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        if secrets.compare_digest(supplied_hash, project.access_token_hash):
+            return project
+    if user and project.owner_user_id == user.id:
+        return project
+    raise HTTPException(status_code=404, detail="Project not found.")
 
 
 def _source_payload(row: ProjectSource) -> dict[str, Any]:
@@ -394,8 +421,10 @@ def _persist_compilation(
             ScholarshipRequirementRecord.compilation_status.in_({"compiled", "needs_review"}),
         )
     ).all()
+    current_fingerprints = {requirement.fingerprint for requirement in compilation.requirements}
     for prior_requirement in prior_requirements:
-        prior_requirement.compilation_status = "superseded"
+        if prior_requirement.fingerprint not in current_fingerprints:
+            prior_requirement.compilation_status = "superseded"
 
     raw_claims = {claim.claim_id: claim for claim in claims if getattr(claim, "claim_id", None)}
     for requirement in compilation.requirements:
@@ -411,8 +440,9 @@ def _persist_compilation(
             )
         )
         if existing is not None:
-            if existing.compilation_status == "superseded":
+            if not existing.is_user_overridden:
                 existing.compilation_status = compilation_status
+                existing.is_disabled = requirement.is_disabled
             continue
         raw_claim = raw_claims.get(requirement.claim_id)
         db.add(ScholarshipRequirementRecord(
@@ -426,6 +456,7 @@ def _persist_compilation(
             label=requirement.label,
             field=requirement.field,
             operator=requirement.operator,
+            original_machine_operator=requirement.operator,
             expected_value=requirement.expected_value,
             original_claim_text=requirement.original_claim_text,
             required_document_id=requirement.required_document_id,
@@ -446,6 +477,8 @@ def _persist_compilation(
             expected_as_of_date=requirement.expected_as_of_date,
             original_machine_value=raw_claim.value if raw_claim else None,
             compiler_version=requirement.compiler_version,
+            parse_method=requirement.parse_method,
+            is_disabled=requirement.is_disabled,
         ))
 
     for fact in compilation.scholarship_facts:
@@ -1027,6 +1060,203 @@ def get_latest_report(
     }
 
 
+def _cross_source_fact_conflicts(
+    db: Session,
+    scholarship: ScholarshipRecord,
+) -> set[str]:
+    facts = db.scalars(
+        select(CompiledScholarshipFact).where(
+            CompiledScholarshipFact.scholarship_id == scholarship.id,
+        )
+    ).all()
+    statuses = fact_supersession_statuses(facts)
+    groups: dict[tuple[str, str | None, str | None], list[CompiledScholarshipFact]] = {}
+    for fact in facts:
+        cycle = fact.application_cycle or scholarship.application_cycle
+        if scholarship.application_cycle and cycle not in {None, scholarship.application_cycle}:
+            continue
+        groups.setdefault((fact.fact_type, cycle, fact.applicant_category), []).append(fact)
+
+    conflicts = set()
+    for (fact_type, _cycle, _category), group in groups.items():
+        signatures = {
+            (fact.value, fact.currency, fact.payment_period)
+            for fact in group
+        }
+        source_ids = {fact.source_id for fact in group if fact.source_id}
+        active = [
+            fact for fact in group
+            if not statuses.get(fact.fingerprint, (False, False, None))[0]
+        ]
+        active_signatures = {
+            (fact.value, fact.currency, fact.payment_period)
+            for fact in active
+        }
+        needs_review = any(
+            statuses.get(fact.fingerprint, (False, False, None))[1]
+            for fact in group
+        )
+        if (
+            len(signatures) > 1
+            and len(source_ids) > 1
+            and (len(active_signatures) > 1 or needs_review)
+        ):
+            conflicts.add(fact_type)
+    return conflicts
+
+
+def _cross_source_requirement_warnings(
+    db: Session,
+    scholarship: ScholarshipRecord,
+) -> list[str]:
+    requirements = db.scalars(
+        select(ScholarshipRequirementRecord).where(
+            ScholarshipRequirementRecord.scholarship_id == scholarship.id,
+            ScholarshipRequirementRecord.compilation_status.in_({"compiled", "needs_review"}),
+        )
+    ).all()
+    groups: dict[tuple[Any, ...], list[ScholarshipRequirementRecord]] = {}
+    for requirement in requirements:
+        cycle = requirement.application_cycle or scholarship.application_cycle
+        groups.setdefault(
+            (
+                requirement.requirement_key,
+                requirement.field,
+                cycle,
+                requirement.applicant_category,
+                requirement.expected_currency,
+                requirement.expected_period,
+                requirement.expected_value_scale,
+            ),
+            [],
+        ).append(requirement)
+    warnings = []
+    for (_key, field, _cycle, _category, _currency, _period, _scale), group in groups.items():
+        signatures = {
+            json.dumps(item.expected_value, sort_keys=True, default=str)
+            for item in group
+        }
+        source_ids = {item.source_id for item in group if item.source_id}
+        if len(signatures) > 1 and len(source_ids) > 1:
+            warnings.append(
+                f"Conflicting {field or 'eligibility'} requirement evidence appears across sources; review the linked quotations."
+            )
+    return warnings
+
+
+@router.get("/projects/{project_id}/scholarship")
+def get_project_scholarship(
+    project_id: str,
+    x_project_token: str | None = Header(default=None, alias="X-Project-Token"),
+    user: UserAccount | None = Depends(get_optional_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    project = _authorized_project_for_user(db, project_id, x_project_token, user)
+    if not project.latest_completed_run_id:
+        raise HTTPException(status_code=404, detail="This project has no completed scholarship analysis.")
+    run = db.get(AnalysisRun, project.latest_completed_run_id)
+    if run is None or run.status != "completed":
+        raise HTTPException(status_code=404, detail="This project has no completed scholarship analysis.")
+    scholarship = db.scalar(
+        select(ScholarshipRecord).where(ScholarshipRecord.project_id == project.id)
+    )
+    if scholarship is None or scholarship.provenance != "proofpath_compiled":
+        raise HTTPException(status_code=404, detail="No compiled scholarship is available for this project.")
+    if user and not x_project_token and scholarship.owner_user_id not in {None, user.id}:
+        raise HTTPException(status_code=404, detail="No compiled scholarship is available for this project.")
+
+    conflicts = _cross_source_fact_conflicts(db, scholarship)
+    warnings = _cross_source_requirement_warnings(db, scholarship)
+    scholarship_payload = _scholarship_payload(db, scholarship)
+    if "award_amount" in conflicts:
+        scholarship_payload["amount"] = None
+        scholarship_payload["currency"] = None
+        warnings.append("Conflicting award amount evidence appears across sources; the amount is withheld pending review.")
+    if "deadline" in conflicts:
+        scholarship_payload["deadline"] = None
+        warnings.append("Conflicting deadline evidence appears across sources; the deadline is withheld pending review.")
+    scholarship_payload.update({
+        "is_demo": False,
+        "is_outdated": run.input_version != project.input_version,
+        "analysis_run_id": run.id,
+        "analysis_input_version": run.input_version,
+        "current_input_version": project.input_version,
+        "warnings": warnings,
+    })
+    return scholarship_payload
+
+
+@router.get("/scholarships")
+def list_user_scholarships(
+    user: UserAccount = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    ensure_demo_catalogue(db)
+    demos = db.scalars(
+        select(ScholarshipRecord)
+        .where(ScholarshipRecord.is_demo.is_(True))
+        .order_by(ScholarshipRecord.title)
+    ).all()
+    completed_owned = db.scalars(
+        select(ScholarshipRecord)
+        .join(ResearchProject, ScholarshipRecord.project_id == ResearchProject.id)
+        .join(AnalysisRun, AnalysisRun.id == ResearchProject.latest_completed_run_id)
+        .where(
+            ScholarshipRecord.is_demo.is_(False),
+            ScholarshipRecord.provenance == "proofpath_compiled",
+            ScholarshipRecord.owner_user_id == user.id,
+            ResearchProject.owner_user_id == user.id,
+            AnalysisRun.status == "completed",
+        )
+        .order_by(ScholarshipRecord.title)
+    ).all()
+    payloads = []
+    for scholarship in [*demos, *completed_owned]:
+        payload = _scholarship_payload(db, scholarship)
+        payload["is_demo"] = scholarship.is_demo
+        payloads.append(payload)
+    return {"scholarships": payloads}
+
+
+@router.patch("/projects/{project_id}/requirements/{requirement_id}")
+def review_project_requirement(
+    project_id: str,
+    requirement_id: str,
+    payload: RequirementReviewPatch,
+    x_project_token: str | None = Header(default=None, alias="X-Project-Token"),
+    user: UserAccount | None = Depends(get_optional_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    project = db.get(ResearchProject, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    requirement = db.scalar(
+        select(ScholarshipRequirementRecord).where(
+            ScholarshipRequirementRecord.id == requirement_id,
+            ScholarshipRequirementRecord.project_id == project.id,
+        )
+    )
+    if requirement is None:
+        raise HTTPException(status_code=404, detail="Source-compiled requirement not found.")
+    scholarship = db.get(ScholarshipRecord, requirement.scholarship_id)
+    if scholarship is None:
+        raise HTTPException(status_code=404, detail="Source-compiled requirement not found.")
+    actor = _requirement_review_actor(
+        db, scholarship, requirement, user, x_project_token, expected_project_id=project.id
+    )
+    if actor is None:
+        raise HTTPException(status_code=404, detail="Source-compiled requirement not found.")
+    return _apply_requirement_review(
+        db,
+        scholarship,
+        requirement,
+        payload,
+        user if actor[0] == "user" else None,
+        actor[0],
+        actor[1],
+    )
+
+
 @router.get("/projects/{project_id}/compiled-requirements")
 def get_compiled_requirements(
     project_id: str,
@@ -1081,16 +1311,20 @@ def get_compiled_requirements(
         ).all()
 
     def serialize_requirement(item: ScholarshipRequirementRecord) -> dict[str, Any]:
+        reviewer_override = item.reviewer_override if isinstance(item.reviewer_override, dict) else {}
         return {
             "id": item.id,
             "fingerprint": item.fingerprint,
             "requirement_key": item.requirement_key,
             "label": item.label,
             "field": item.field,
-            "operator": item.operator,
-            "expected_value": item.expected_value,
+            "operator": reviewer_override.get("operator", item.operator),
+            "original_machine_operator": item.original_machine_operator or item.operator,
+            "expected_value": reviewer_override.get("expected_value", item.expected_value),
             "original_claim_text": item.original_claim_text,
             "original_machine_value": item.original_machine_value,
+            "is_disabled": item.is_disabled,
+            "is_user_overridden": item.is_user_overridden,
             "normalized_value": item.normalized_value,
             "normalization_details": item.normalization_details,
             "source_id": item.source_id,
@@ -1103,6 +1337,7 @@ def get_compiled_requirements(
             "application_cycle": item.application_cycle,
             "applicant_category": item.applicant_category,
             "compiler_version": item.compiler_version,
+            "parse_method": item.parse_method,
             "reviewer_override": item.reviewer_override,
             "reviewed_at": _now_iso(item.reviewed_at),
             "review_reason": item.review_reason,

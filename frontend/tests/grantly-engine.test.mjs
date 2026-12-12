@@ -177,10 +177,11 @@ test('empty requirements are insufficient information, never a perfect match', (
   assert.equal(result.decisionStatus, 'insufficient_information');
 });
 
-test('disabled requirements remain visible as unresolved blockers', () => {
+test('disabled requirements are excluded from eligibility results', () => {
   const result = evaluate({ scholarship: { ...scholarship, requirements: [{ ...scholarship.requirements[0], enabled: false }] } });
-  assert.equal(result.results[0].status, 'unresolved');
+  assert.equal(result.results.length, 0);
   assert.equal(result.canApply, false);
+  assert.equal(result.decisionStatus, 'insufficient_information');
 });
 
 test('all disabled requirements cannot yield eligibility', () => {

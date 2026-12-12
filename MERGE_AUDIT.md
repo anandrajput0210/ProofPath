@@ -124,20 +124,35 @@ do not include file uploads or independent document verification.
 
 ## Final status and verification
 
-The actual layouts and target integration points were inspected before edits.
-Final local verification passed on `feat/grantly-merge`:
+The integration tasks are implemented on `feat/grantly-merge-v2` in separate
+commits for Tasks 0–5.
 
-- Backend: `python -m unittest discover -s tests -v` — **103 tests passed**,
-  including the reviewer-override audit test.
-- Frontend: source-coverage suite — **19 tests passed**; Grantly engine suites
-  — **73 tests passed**; TypeScript check and Vite production build — **PASS**.
-- The latest comparison and next-action UI changes are included in the passing
-  TypeScript check and production build. A local browser smoke test also
-  previously confirmed registration, profile persistence, recommendations,
-  and application tracking.
+Final local verification:
 
-SQLite migrations and local account/API flows are covered by automated tests.
-PostgreSQL SQL is present but has not been executed against a live PostgreSQL
-service. No production deployment, live Gemini behavior, or deployed
-authentication environment has been validated. Do not treat this branch as
-merged, production-ready, or deployed.
+- `backend`: `python -m unittest discover -s tests -v` — **147 tests passed**.
+- `frontend`: `npm run test:source-coverage` — **19 tests passed**.
+- `frontend`: `npm run test:grantly-engine` — **77 tests passed**.
+- `frontend`: `npm run build` — **TypeScript check and Vite production build
+  passed**.
+- A local browser check exercised the responsive navigation drawer, Escape
+  close, and Document Center route. The document width did not
+  exceed the 360px mobile viewport.
+- `docs/ui-audit.md` records baseline screenshots, post-change Today captures,
+  concrete design differences, and the limitations of the integrated browser
+  capture.
+
+Measured production assets, built from the Task 4 commit and the final UI
+working tree with the same installed dependencies:
+
+| Asset | Before (raw / gzip) | After (raw / gzip) |
+| --- | ---: | ---: |
+| JavaScript | 343.91 / 99.46 kB | 352.68 / 101.83 kB |
+| CSS | 61.89 / 12.07 kB | 79.46 / 15.36 kB |
+
+SQLite migrations and account/API behavior are covered by the backend tests.
+PostgreSQL migrations were not run against a live PostgreSQL server. No live
+Gemini key or deployment was available. Therefore the full manual register,
+profile-save, sample-source ingestion, evidence-report, override,
+recommendation/comparison, and logout smoke test was not completed. No skipped
+or deleted tests are reported. Do not treat this branch as merged, deployed,
+or production-ready.
