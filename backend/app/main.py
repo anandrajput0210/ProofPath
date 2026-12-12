@@ -49,11 +49,13 @@ _configured_cors_origins = [
 ]
 if "*" in _configured_cors_origins:
     raise RuntimeError("CORS_ORIGINS must list explicit origins when credentialed sessions are enabled.")
+if not _configured_cors_origins:
+    raise RuntimeError("CORS_ORIGINS must contain at least one explicit origin.")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_configured_cors_origins,
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["Content-Type", "X-Project-Token", "X-CSRF-Token"],
 )
 
@@ -699,6 +701,7 @@ async def analyze_scholarship_sources(
 # --- Phase 5: persistence and repeatable project lifecycle --------------------
 from app.database import init_db as _init_persistence_db
 from app.auth_api import router as _auth_router
+from app.grantly_api import profile_router as _profile_router
 from app.grantly_api import router as _grantly_router
 from app.project_api import recover_interrupted_runs as _recover_interrupted_runs
 from app.project_api import router as _project_router
@@ -714,4 +717,5 @@ def _initialize_phase5_persistence() -> None:
 app.include_router(_project_router)
 app.include_router(_auth_router)
 app.include_router(_grantly_router)
+app.include_router(_profile_router)
 app.include_router(_source_registry_router)

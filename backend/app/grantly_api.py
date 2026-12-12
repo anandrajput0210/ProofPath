@@ -39,6 +39,7 @@ from app.requirement_compiler import _CATEGORIES, _LEVELS, _STATES, fact_superse
 from app.document_storage import ALLOWED_DOCUMENT_TYPES, LocalDocumentStorage, MAX_DOCUMENT_BYTES
 
 router = APIRouter(prefix="/api/grantly", tags=["Grantly"])
+profile_router = APIRouter(prefix="/api/profile", tags=["profile"])
 _APPLICATION_STAGES = {"saved", "preparing", "ready", "applied", "under_review", "completed"}
 _OPERATORS = {
     "equals", "not_equals", "greater_than", "less_than", "greater_than_or_equal",
@@ -92,6 +93,41 @@ class ProfilePatch(BaseModel):
         except ValueError as exc:
             raise ValueError("Use a valid ISO date (YYYY-MM-DD).") from exc
         return value
+
+
+class ProfileMeUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = Field(default=None, max_length=200)
+    level: Literal["undergraduate", "postgraduate", "doctoral"] | None = None
+    gpa: float | None = Field(default=None, ge=0, le=10)
+    familyIncome: float | None = Field(default=None, ge=0)
+    category: str | None = Field(default=None, max_length=80)
+    state: str | None = Field(default=None, max_length=100)
+
+    @field_validator("category")
+    @classmethod
+    def canonicalize_category(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        normalized = " ".join(value.casefold().split())
+        canonical = _CATEGORIES.get(normalized)
+        if canonical is None and normalized == "other":
+            canonical = "other"
+        if canonical is None:
+            raise ValueError("Choose a supported canonical applicant category.")
+        return canonical
+
+    @field_validator("state")
+    @classmethod
+    def canonicalize_state(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        normalized = " ".join(value.casefold().split())
+        canonical = _STATES.get(normalized)
+        if canonical is None:
+            raise ValueError("Choose a supported state or union territory.")
+        return canonical
 
 
 class DocumentCreate(BaseModel):
@@ -943,6 +979,31 @@ def update_profile(
     user: UserAccount = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    return _update_profile_fields(db, user, payload.model_dump(exclude_unset=True))
+
+
+@profile_router.get("/me")
+def get_my_profile(
+    user: UserAccount = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return _profile_payload(_get_or_create_profile(db, user), user)
+
+
+@profile_router.put("/me")
+def update_my_profile(
+    payload: ProfileMeUpdate,
+    user: UserAccount = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    return _update_profile_fields(db, user, payload.model_dump(exclude_unset=True))
+
+
+def _update_profile_fields(
+    db: Session,
+    user: UserAccount,
+    updates: dict[str, Any],
+) -> dict[str, Any]:
     profile = _get_or_create_profile(db, user)
     columns = {
         "name": "name",
@@ -976,7 +1037,7 @@ def update_profile(
         "ageAsOfDate": "age_as_of_date",
         "attributes": "attributes",
     }
-    for key, value in payload.model_dump(exclude_unset=True).items():
+    for key, value in updates.items():
         if key == "email":
             continue
         if key == "name" and isinstance(value, str):

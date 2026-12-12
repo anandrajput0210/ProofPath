@@ -220,6 +220,43 @@ class GrantlyApiTests(unittest.TestCase):
         self.assertEqual(ready.status_code, 200, ready.text)
         self.assertEqual(ready.json()["stage"], "ready")
 
+    def test_profile_me_validates_canonical_values_and_shares_persisted_profile(self):
+        response = self.client.put(
+            "/api/profile/me",
+            headers=self.headers,
+            json={
+                "name": "Student",
+                "level": "undergraduate",
+                "gpa": 9.2,
+                "familyIncome": 125000,
+                "category": "Other Backward Classes",
+                "state": "orissa",
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["category"], "obc")
+        self.assertEqual(response.json()["state"], "Odisha")
+        self.assertEqual(response.json()["gpa"], 9.2)
+        self.assertEqual(self.client.get("/api/profile/me").json()["familyIncome"], 125000)
+        self.assertEqual(self.client.get("/api/grantly/profile").json()["state"], "Odisha")
+
+        invalid_values = [
+            {"level": "school"},
+            {"gpa": 10.1},
+            {"familyIncome": -1},
+            {"category": "unrecognized"},
+            {"state": "Atlantis"},
+            {"user_id": "another-user"},
+        ]
+        for values in invalid_values:
+            with self.subTest(values=values):
+                invalid = self.client.put(
+                    "/api/profile/me",
+                    headers=self.headers,
+                    json=values,
+                )
+                self.assertEqual(invalid.status_code, 422, invalid.text)
+
     def test_only_issuer_verified_unexpired_documents_satisfy_document_conditions(self):
         self.client.patch("/api/grantly/profile", headers=self.headers, json={"state": "Karnataka"})
         document = self.client.post(
@@ -294,6 +331,7 @@ class GrantlyApiTests(unittest.TestCase):
 
         other = self.client.post(
             "/api/auth/register",
+            headers=self.headers,
             json={"email": "second-vault-user@example.test", "password": "another correct horse"},
         )
         self.assertEqual(other.status_code, 201)

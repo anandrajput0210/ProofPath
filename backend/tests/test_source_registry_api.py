@@ -304,6 +304,7 @@ class ScholarshipSourceRegistryApiTests(unittest.TestCase):
     def test_ordinary_student_cannot_register_or_review_sources(self):
         other = self.client.post(
             "/api/auth/register",
+            headers=self.headers,
             json={"email": "ordinary-student@example.test", "password": "correct horse battery"},
         )
         self.assertEqual(other.status_code, 201)

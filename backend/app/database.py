@@ -58,6 +58,7 @@ class UserSession(Base):
     csrf_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
@@ -625,6 +626,11 @@ def apply_pending_migrations(engine=None) -> None:
                 "VALUES (6, 'compiled_requirement_overrides', CURRENT_TIMESTAMP) "
                 "ON CONFLICT (version) DO NOTHING"
             )
+            connection.exec_driver_sql(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (7, 'session_idle_expiry', CURRENT_TIMESTAMP) "
+                "ON CONFLICT (version) DO NOTHING"
+            )
         return
 
     with target.connect() as connection:
@@ -741,6 +747,29 @@ def apply_pending_migrations(engine=None) -> None:
             migration_connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, name, applied_at) "
                 "VALUES (6, 'compiled_requirement_overrides', CURRENT_TIMESTAMP) "
+                "ON CONFLICT (version) DO NOTHING"
+            )
+
+    with target.connect() as connection:
+        applied_session_idle_expiry = connection.execute(
+            text("SELECT 1 FROM schema_migrations WHERE version = 7")
+        ).first()
+    if not applied_session_idle_expiry:
+        migration_path = Path(__file__).resolve().parents[1] / "migrations" / dialect / "007_session_idle_expiry.sql"
+        if not migration_path.is_file():
+            raise RuntimeError(f"Required database migration is missing: {migration_path}")
+        statements = [statement.strip() for statement in migration_path.read_text(encoding="utf-8").split(";") if statement.strip()]
+        with target.begin() as migration_connection:
+            existing_columns = {
+                column["name"] for column in inspect(migration_connection).get_columns("user_sessions")
+            }
+            for statement in statements:
+                if statement.lower().startswith("alter table user_sessions add column last_seen_at") and "last_seen_at" in existing_columns:
+                    continue
+                migration_connection.exec_driver_sql(statement)
+            migration_connection.exec_driver_sql(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (7, 'session_idle_expiry', CURRENT_TIMESTAMP) "
                 "ON CONFLICT (version) DO NOTHING"
             )
 
