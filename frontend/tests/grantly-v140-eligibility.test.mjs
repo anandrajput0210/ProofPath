@@ -166,7 +166,7 @@ test('seeded Progress Support record asks for the missing income certificate', (
   const certificate = assessment.results.find((item) => item.requirementId === 'ps-certificate');
   assert.equal(certificate.label, 'Income certificate');
   assert.equal(certificate.status, 'document_missing');
-  const action = generateNextActions(assessment, seededScholarship)
+  const action = generateNextActions(assessment, seededScholarship, undefined, new Date(2026, 10, 7))
     .find((item) => item.id.includes('ps-certificate'));
   assert.equal(action.actionType, 'upload_document');
   assert.match(action.title, /Prepare income certificate/i);
