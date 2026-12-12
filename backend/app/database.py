@@ -377,6 +377,7 @@ class ScholarshipRequirementRecord(Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     review_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     compiler_version: Mapped[str] = mapped_column(String(24), nullable=False)
+    parse_method: Mapped[str] = mapped_column(String(24), nullable=False, default="deterministic")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utc_now, onupdate=utc_now)
 
@@ -594,6 +595,11 @@ def apply_pending_migrations(engine=None) -> None:
                 "VALUES (4, 'scholarship_source_registry', CURRENT_TIMESTAMP) "
                 "ON CONFLICT (version) DO NOTHING"
             )
+            connection.exec_driver_sql(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (5, 'gemini_requirement_fallback', CURRENT_TIMESTAMP) "
+                "ON CONFLICT (version) DO NOTHING"
+            )
         return
 
     with target.connect() as connection:
@@ -661,6 +667,29 @@ def apply_pending_migrations(engine=None) -> None:
             migration_connection.exec_driver_sql(
                 "INSERT INTO schema_migrations (version, name, applied_at) "
                 "VALUES (4, 'scholarship_source_registry', CURRENT_TIMESTAMP) "
+                "ON CONFLICT (version) DO NOTHING"
+            )
+
+    with target.connect() as connection:
+        applied_gemini_fallback = connection.execute(
+            text("SELECT 1 FROM schema_migrations WHERE version = 5")
+        ).first()
+    if not applied_gemini_fallback:
+        migration_path = Path(__file__).resolve().parents[1] / "migrations" / dialect / "005_gemini_requirement_fallback.sql"
+        if not migration_path.is_file():
+            raise RuntimeError(f"Required database migration is missing: {migration_path}")
+        statements = [statement.strip() for statement in migration_path.read_text(encoding="utf-8").split(";") if statement.strip()]
+        with target.begin() as migration_connection:
+            existing_columns = {
+                column["name"] for column in inspect(migration_connection).get_columns("scholarship_requirements")
+            }
+            for statement in statements:
+                if statement.lower().startswith("alter table scholarship_requirements add column parse_method") and "parse_method" in existing_columns:
+                    continue
+                migration_connection.exec_driver_sql(statement)
+            migration_connection.exec_driver_sql(
+                "INSERT INTO schema_migrations (version, name, applied_at) "
+                "VALUES (5, 'gemini_requirement_fallback', CURRENT_TIMESTAMP) "
                 "ON CONFLICT (version) DO NOTHING"
             )
 

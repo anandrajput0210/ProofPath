@@ -285,6 +285,7 @@ def _requirement_payload(db: Session, requirement: ScholarshipRequirementRecord)
         "enabled": requirement.compilation_status not in {"disabled", "superseded"},
         "compilationStatus": requirement.compilation_status,
         "originalMachineValue": requirement.original_machine_value,
+        "parseMethod": requirement.parse_method,
         "normalizedValue": requirement.normalized_value,
         "normalizationDetails": requirement.normalization_details,
         "extractedUnit": (

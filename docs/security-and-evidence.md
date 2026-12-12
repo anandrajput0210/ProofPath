@@ -8,6 +8,7 @@
 - A quotation match confirms text presence; it does not prove the interpretation is correct, the source is authoritative, or the information is current or applicable to an applicant.
 - A failed source is not treated as evidence that a requirement is missing. Findings are scoped to successfully reviewed material.
 - Missing support is reported as `No validated evidence identified`, not as proof that a fact does not exist.
+- Requirement compilation uses deterministic parsing first. A Gemini fallback may classify only verified claims in supported income, academic, residency/category, or document subfields; every source snippet is revalidated and fallback rules remain marked for human verification. Numeric values are derived from cited text, never accepted from the model. Unsupported criteria (including age details without the required explicit context, full-time enrolment, and institution recognition) remain unresolved and traceable.
 
 ## Comparison rules
 

@@ -446,6 +446,7 @@ def _persist_compilation(
             expected_as_of_date=requirement.expected_as_of_date,
             original_machine_value=raw_claim.value if raw_claim else None,
             compiler_version=requirement.compiler_version,
+            parse_method=requirement.parse_method,
         ))
 
     for fact in compilation.scholarship_facts:

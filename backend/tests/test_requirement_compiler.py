@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import unittest
+import os
+from unittest.mock import patch
 
 from app.analysis_engine import VerifiedClaim
 from app.requirement_compiler import SourceContext, compile_verified_claims
@@ -41,9 +43,20 @@ class VerifiedRequirementCompilerTests(unittest.TestCase):
         fields.update(overrides)
         return VerifiedClaim(**fields)
 
-    def compile(self, claim: VerifiedClaim, quotation: str | None = None):
+    def compile(self, claim: VerifiedClaim, quotation: str | None = None, gemini_caller=None):
         source_text = quotation if quotation is not None else claim.quotation
-        return compile_verified_claims([claim], [self.source(source_text)])
+        return compile_verified_claims([claim], [self.source(source_text)], gemini_caller=gemini_caller)
+
+    def fallback_claim(self, quote: str) -> VerifiedClaim:
+        return self.claim(
+            quote,
+            subfield="Income limits",
+            claim_text=quote,
+            value_type="text",
+            value=None,
+            currency=None,
+            unit_or_period=None,
+        )
 
     def test_exact_income_claim_compiles_with_traceable_source_and_inr_conversion(self):
         quote = "Applicants whose annual family income is at most ₹5 lakh may apply."
@@ -60,8 +73,73 @@ class VerifiedRequirementCompilerTests(unittest.TestCase):
         self.assertEqual(requirement.page_number, 2)
         self.assertEqual(requirement.quotation, quote)
         self.assertEqual(requirement.validation_status, "exact_match")
-        self.assertEqual(requirement.compiler_version, "2")
+        self.assertEqual(requirement.compiler_version, "3")
         self.assertEqual(result.unresolved_claims, [])
+
+    def test_gemini_fallback_derives_numeric_value_from_source_snippets(self):
+        quote = "Annual family income should not exceed ₹5 lakh per annum."
+        claim = self.fallback_claim(quote)
+        response = {
+            "claim_id": claim.claim_id,
+            "field": "familyIncome",
+            "operator": "less_than_or_equal",
+            "source_snippets": ["Annual family income should not exceed ₹5 lakh per annum."],
+            "label": "Annual family income",
+            "expected_value": 1,
+        }
+        result = self.compile(claim, gemini_caller=lambda _claim: response)
+
+        self.assertEqual(len(result.requirements), 1)
+        requirement = result.requirements[0]
+        self.assertEqual(requirement.expected_value, "500000")
+        self.assertEqual(requirement.parse_method, "gemini")
+        self.assertTrue(requirement.needs_verification)
+        self.assertEqual(requirement.normalization_details["parse_method"], "gemini")
+        self.assertEqual(result.unresolved_claims, [])
+
+    def test_gemini_fallback_rejects_hallucinated_source_snippets(self):
+        quote = "Annual family income should not exceed ₹5 lakh per annum."
+        claim = self.fallback_claim(quote)
+        response = {
+            "claim_id": claim.claim_id,
+            "field": "familyIncome",
+            "operator": "less_than_or_equal",
+            "source_snippets": ["income must be below ₹1 crore"],
+            "label": "Annual family income",
+        }
+        result = self.compile(claim, gemini_caller=lambda _claim: response)
+
+        self.assertEqual(result.requirements, [])
+        self.assertIn("not verbatim", result.unresolved_claims[0].reason)
+
+    def test_gemini_fallback_is_skipped_when_no_api_key_is_configured(self):
+        quote = "Annual family income should not exceed ₹5 lakh per annum."
+        claim = self.fallback_claim(quote)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), patch(
+            "app.requirement_compiler._call_gemini_requirement_fallback"
+        ) as caller:
+            result = self.compile(claim)
+
+        caller.assert_not_called()
+        self.assertEqual(result.requirements, [])
+        self.assertEqual(len(result.unresolved_claims), 1)
+
+    def test_gemini_fallback_recompile_keeps_the_same_fingerprint(self):
+        quote = "Annual family income should not exceed ₹5 lakh per annum."
+        claim = self.fallback_claim(quote)
+        response = {
+            "claim_id": claim.claim_id,
+            "field": "familyIncome",
+            "operator": "less_than_or_equal",
+            "source_snippets": ["Annual family income should not exceed ₹5 lakh per annum."],
+            "label": "Annual family income",
+        }
+        caller = lambda _claim: response
+
+        first = self.compile(claim, gemini_caller=caller).requirements[0]
+        retry = self.compile(claim, gemini_caller=caller).requirements[0]
+
+        self.assertEqual(first.fingerprint, retry.fingerprint)
 
     def test_normalized_match_compiles_only_after_quote_revalidation(self):
         quote = "Annual family income at most ₹5 lakh."

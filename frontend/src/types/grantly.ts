@@ -50,6 +50,7 @@ export type ScholarshipRequirement = {
   failureAction?: string;
   enabled?: boolean;
   compilationStatus?: RequirementCompilationStatus;
+  parseMethod?: 'deterministic' | 'gemini';
   originalMachineValue?: RequirementScalar | RequirementScalar[] | null;
   normalizedValue?: string | null;
   normalizationDetails?: Record<string, unknown> | null;

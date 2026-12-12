@@ -27,11 +27,12 @@ class DatabaseMigrationTests(unittest.TestCase):
         self.assertIn("academic_year", scholarship_columns)
         requirement_columns = {column["name"] for column in inspect(self.engine).get_columns("scholarship_requirements")}
         self.assertIn("registry_evidence_id", requirement_columns)
+        self.assertIn("parse_method", requirement_columns)
         with self.engine.connect() as connection:
             versions = connection.execute(
                 text("SELECT version FROM schema_migrations ORDER BY version")
             ).scalars().all()
-        self.assertEqual(versions, [1, 2, 3, 4])
+        self.assertEqual(versions, [1, 2, 3, 4, 5])
 
     def test_legacy_database_preserves_projects_and_adds_grantly_schema_idempotently(self):
         with self.engine.begin() as connection:
@@ -61,6 +62,8 @@ class DatabaseMigrationTests(unittest.TestCase):
         self.assertIn("scholarship_sources", tables)
         self.assertIn("source_ingestion_records", tables)
         self.assertIn("scholarship_registry_evidence", tables)
+        requirement_columns = {column["name"] for column in inspect(self.engine).get_columns("scholarship_requirements")}
+        self.assertIn("parse_method", requirement_columns)
         with self.engine.connect() as connection:
             project = connection.execute(
                 text("SELECT scholarship_name, owner_user_id FROM research_projects WHERE id = 'legacy-project'")
@@ -69,7 +72,7 @@ class DatabaseMigrationTests(unittest.TestCase):
                 text("SELECT version FROM schema_migrations ORDER BY version")
             ).scalars().all()
         self.assertEqual(project, ("Existing project", None))
-        self.assertEqual(versions, [1, 2, 3, 4])
+        self.assertEqual(versions, [1, 2, 3, 4, 5])
 
 
 if __name__ == "__main__":
